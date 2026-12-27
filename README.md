@@ -97,11 +97,9 @@ would each need their own.
 | Resolution | 1280x720 to 3840x2160 | The size of the picture |
 | Picture | Wide 16:9, original 4:3 | Wide shows more of the scene |
 | VSync | On, off | On, the picture does not tear. Off, the game answers a little faster |
+| Smooth edges | On, off | Draws twice as finely, then shrinks. Asks more of the graphics card |
 | Brightness | 50 % to 200 % | 100 % is the original |
 | CRT look | On, off | Scanlines and dark edges |
-| Drawing | High resolution, as on the PS2 | The second is the console's own small picture, enlarged |
-| Smooth edges | On, off | Draws twice as finely, then shrinks. Asks more of the graphics card |
-| Sharp text | On, off | Redraws the writing at the chosen resolution |
 | Show speed | On, off | Pictures per second of the game (50 is normal) and of the screen |
 
 ## Compatibility

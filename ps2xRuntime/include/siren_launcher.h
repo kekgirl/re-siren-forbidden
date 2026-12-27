@@ -18,23 +18,23 @@ namespace siren
     struct Settings
     {
         int width = 1920, height = 1080, fullscreen = 1, crt = 1, wide = 1, vsync = 1;
-        int hd = 1, smooth = 0, text = 1, bright = 100, speed = 0;
+        int smooth = 0, bright = 100, speed = 0;
         std::string disc; // UTF-8 path of the disc image
     };
 
     inline Settings g_settings; // the running game reads crt from here
 
-    // Line 1: "WxH fullscreen=N crt=N wide=N vsync=N hd=N smooth=N text=N bright=N speed=N", line 2: disc path. Anything malformed keeps the defaults.
+    // Line 1: "WxH fullscreen=N crt=N wide=N vsync=N smooth=N bright=N speed=N", line 2: disc path. Anything malformed keeps the defaults.
     inline Settings parseSettings(const std::string &text)
     {
         Settings s, r;
         const size_t eol = text.find('\n');
-        if (std::sscanf(text.c_str(), "%dx%d fullscreen=%d crt=%d wide=%d vsync=%d hd=%d smooth=%d text=%d bright=%d speed=%d", &r.width, &r.height, &r.fullscreen,
-                        &r.crt, &r.wide, &r.vsync, &r.hd, &r.smooth, &r.text, &r.bright, &r.speed) >= 3 &&
+        if (std::sscanf(text.c_str(), "%dx%d fullscreen=%d crt=%d wide=%d vsync=%d smooth=%d bright=%d speed=%d", &r.width, &r.height, &r.fullscreen,
+                        &r.crt, &r.wide, &r.vsync, &r.smooth, &r.bright, &r.speed) >= 3 &&
             r.width >= 640 && r.width <= 7680 && r.height >= 480 && r.height <= 4320)
         {
             s = r;
-            for (int Settings::*flag : {&Settings::fullscreen, &Settings::crt, &Settings::wide, &Settings::vsync, &Settings::hd, &Settings::smooth, &Settings::text, &Settings::speed})
+            for (int Settings::*flag : {&Settings::fullscreen, &Settings::crt, &Settings::wide, &Settings::vsync, &Settings::smooth, &Settings::speed})
                 s.*flag = r.*flag != 0;
             s.bright = std::clamp(r.bright, 50, 200);
         }
@@ -46,8 +46,8 @@ namespace siren
     inline std::string formatSettings(const Settings &s)
     {
         return std::to_string(s.width) + "x" + std::to_string(s.height) + " fullscreen=" + std::to_string(s.fullscreen) +
-               " crt=" + std::to_string(s.crt) + " wide=" + std::to_string(s.wide) + " vsync=" + std::to_string(s.vsync) + " hd=" + std::to_string(s.hd) +
-               " smooth=" + std::to_string(s.smooth) + " text=" + std::to_string(s.text) + " bright=" + std::to_string(s.bright) +
+               " crt=" + std::to_string(s.crt) + " wide=" + std::to_string(s.wide) + " vsync=" + std::to_string(s.vsync) +
+               " smooth=" + std::to_string(s.smooth) + " bright=" + std::to_string(s.bright) +
                " speed=" + std::to_string(s.speed) + "\n" + s.disc + "\n";
     }
 
@@ -205,12 +205,12 @@ namespace siren
         const char *names[] = {"Play", "Graphics", "Disc", "Controls", "Quit"};
         auto stationX = [](float s) { return 130 + s * 210; };
 
-        // The graphics page: two columns of six rows.
-        enum Row { Display, Resolution, Shape, VSync, Bright, Crt, Drawing, Smooth, Text, Speed, Defaults, Back, Rows };
-        const char *rowNames[] = {"Display", "Resolution", "Picture", "VSync", "Brightness", "CRT look",
-                                  "Drawing", "Smooth edges", "Sharp text", "Show speed", "Default settings", "Back"};
-        auto rowX = [](int i) { return i < 6 ? 110.0f : 590.0f; };
-        auto rowY = [](int i) { return 44 + (i % 6) * 41.0f; };
+        // The graphics page: two columns of five rows.
+        enum Row { Display, Resolution, Shape, VSync, Smooth, Bright, Crt, Speed, Defaults, Back, Rows };
+        const char *rowNames[] = {"Display", "Resolution", "Picture", "VSync", "Smooth edges",
+                                  "Brightness", "CRT look", "Show speed", "Default settings", "Back"};
+        auto rowX = [](int i) { return i < 5 ? 110.0f : 590.0f; };
+        auto rowY = [](int i) { return 60 + (i % 5) * 45.0f; };
         auto rowValue = [&](int i) -> std::string {
             switch (i)
             {
@@ -220,9 +220,7 @@ namespace siren
             case VSync: return set.vsync ? "On" : "Off";
             case Bright: return std::to_string(set.bright) + " %";
             case Crt: return set.crt ? "On" : "Off";
-            case Drawing: return set.hd ? "High resolution" : "As on the PS2";
-            case Smooth: return !set.hd ? "-" : set.smooth ? "On" : "Off";
-            case Text: return !set.hd ? "-" : set.text ? "On" : "Off";
+            case Smooth: return set.smooth ? "On" : "Off";
             case Speed: return set.speed ? "On" : "Off";
             default: return "";
             }
@@ -236,9 +234,7 @@ namespace siren
             case VSync: return set.vsync ? "Waits for the screen: no torn picture" : "Answers a little faster, but the picture can tear";
             case Bright: return "The game is meant to be dark. 100 % is the original";
             case Crt: return "Scanlines and dark edges, here and in the game. F2 switches it while playing";
-            case Drawing: return set.hd ? "The scene is drawn at the chosen resolution, by the graphics card" : "The console's own small picture, enlarged. Drawn by the processor";
             case Smooth: return "Draws twice as finely, then shrinks. Asks more of the graphics card";
-            case Text: return "Redraws the game's writing at the chosen resolution";
             case Speed: return "The game's and the screen's pictures per second, in a corner. The game's normal is 50";
             case Defaults: return "Puts this page back as it was. Your disc and controls are kept";
             default: return "Enter, or Backspace";
@@ -256,9 +252,7 @@ namespace siren
             case VSync: set.vsync = !set.vsync; break;
             case Bright: set.bright = std::clamp(set.bright / 10 * 10 + 10 * by, 50, 200); break;
             case Crt: set.crt = !set.crt; break;
-            case Drawing: set.hd = !set.hd; break;
             case Smooth: set.smooth = !set.smooth; break;
-            case Text: set.text = !set.text; break;
             case Speed: set.speed = !set.speed; break;
             }
         };
