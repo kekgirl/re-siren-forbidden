@@ -1,0 +1,1363 @@
+// Included by gs_cpu_backend.cpp, after its helpers. Draws GS primitives with OpenGL into render targets that
+// mirror local memory at a higher resolution. Local memory stays the reference for textures and transfers.
+//
+// Who holds the newest copy of each 8 KB page is tracked by version: ver = newest content, vramVer = what local
+// memory holds, Target::ver = what a render target holds. Pages move between them only when someone needs them.
+
+#include "runtime/gs/gs_hd_frame.h"
+
+extern "C"
+{
+    void *glfwCreateWindow(int, int, const char *, void *, void *);
+    void glfwWindowHint(int, int);
+    void glfwDefaultWindowHints(void);
+    void glfwMakeContextCurrent(void *);
+    void *glfwGetCurrentContext(void);
+    void (*glfwGetProcAddress(const char *))(void);
+}
+
+namespace
+{
+#if defined(_WIN32)
+#define HD_API __stdcall
+#else
+#define HD_API
+#endif
+    using GLsize = ptrdiff_t;
+#define HD_GL(X)                                                                                                       \
+    X(void, Enable, unsigned)                                                                                          \
+    X(void, Disable, unsigned)                                                                                         \
+    X(void, Viewport, int, int, int, int)                                                                              \
+    X(void, Scissor, int, int, int, int)                                                                               \
+    X(void, ClearBufferfv, unsigned, int, const float *)                                                               \
+    X(void, ColorMask, uint8_t, uint8_t, uint8_t, uint8_t)                                                             \
+    X(void, DepthMask, uint8_t)                                                                                        \
+    X(void, DepthFunc, unsigned)                                                                                       \
+    X(void, BlendFuncSeparate, unsigned, unsigned, unsigned, unsigned)                                                 \
+    X(void, BlendEquationSeparate, unsigned, unsigned)                                                                 \
+    X(void, GenTextures, int, unsigned *)                                                                              \
+    X(void, DeleteTextures, int, const unsigned *)                                                                     \
+    X(void, BindTexture, unsigned, unsigned)                                                                           \
+    X(void, ActiveTexture, unsigned)                                                                                   \
+    X(void, TexParameteri, unsigned, unsigned, int)                                                                    \
+    X(void, TexImage2D, unsigned, int, int, int, int, int, unsigned, unsigned, const void *)                           \
+    X(void, TexSubImage2D, unsigned, int, int, int, int, int, unsigned, unsigned, const void *)                        \
+    X(void, BlitFramebuffer, int, int, int, int, int, int, int, int, unsigned, unsigned)                               \
+    X(void, GenFramebuffers, int, unsigned *)                                                                          \
+    X(void, BindFramebuffer, unsigned, unsigned)                                                                       \
+    X(void, FramebufferTexture2D, unsigned, unsigned, unsigned, unsigned, int)                                         \
+    X(void, ReadPixels, int, int, int, int, unsigned, unsigned, void *)                                                \
+    X(void, PixelStorei, unsigned, int)                                                                                \
+    X(void, GenBuffers, int, unsigned *)                                                                               \
+    X(void, BindBuffer, unsigned, unsigned)                                                                            \
+    X(void, BufferData, unsigned, GLsize, const void *, unsigned)                                                      \
+    X(void, BufferSubData, unsigned, GLsize, GLsize, const void *)                                                     \
+    X(void, GenVertexArrays, int, unsigned *)                                                                          \
+    X(void, BindVertexArray, unsigned)                                                                                 \
+    X(void, EnableVertexAttribArray, unsigned)                                                                         \
+    X(void, VertexAttribPointer, unsigned, int, unsigned, uint8_t, int, const void *)                                  \
+    X(void, DrawArrays, unsigned, int, int)                                                                            \
+    X(unsigned, CreateShader, unsigned)                                                                                \
+    X(void, ShaderSource, unsigned, int, const char *const *, const int *)                                             \
+    X(void, CompileShader, unsigned)                                                                                   \
+    X(void, GetShaderiv, unsigned, unsigned, int *)                                                                    \
+    X(void, GetShaderInfoLog, unsigned, int, int *, char *)                                                            \
+    X(unsigned, CreateProgram, void)                                                                                   \
+    X(void, AttachShader, unsigned, unsigned)                                                                          \
+    X(void, LinkProgram, unsigned)                                                                                     \
+    X(void, UseProgram, unsigned)                                                                                      \
+    X(int, GetUniformLocation, unsigned, const char *)                                                                 \
+    X(void, Uniform1i, int, int)                                                                                       \
+    X(void, Uniform4fv, int, int, const float *)                                                                       \
+    X(void *, FenceSync, unsigned, unsigned)                                                                           \
+    X(void, WaitSync, void *, unsigned, uint64_t)                                                                      \
+    X(void, DeleteSync, void *)                                                                                        \
+    X(unsigned, GetError, void)                                                                                        \
+    X(void, Flush, void)
+    struct HdGl
+    {
+#define HD_DECLARE(ret, name, ...) ret(HD_API *name)(__VA_ARGS__) = nullptr;
+        HD_GL(HD_DECLARE)
+#undef HD_DECLARE
+        bool load()
+        {
+            bool ok = true;
+#define HD_LOAD(ret, name, ...) ok &= (name = reinterpret_cast<decltype(name)>(glfwGetProcAddress("gl" #name))) != nullptr;
+            HD_GL(HD_LOAD)
+#undef HD_LOAD
+            // OpenGL 4.5. Macs stop at 4.1: there the pixel shader writes the depth instead. PS2X_GL41=1 forces that way.
+            if (!std::getenv("PS2X_GL41"))
+                ClipControl = reinterpret_cast<decltype(ClipControl)>(glfwGetProcAddress("glClipControl"));
+            return ok;
+        }
+        void(HD_API *ClipControl)(unsigned, unsigned) = nullptr;
+    };
+    HdGl gl;
+
+    enum : unsigned
+    {
+        kGlTriangles = 4, kGlZero = 0, kGlOne = 1, kGlDstAlpha = 0x304, kGlOneMinusDstAlpha = 0x305, kGlSrc1Color = 0x88F9,
+        kGlAdd = 0x8006, kGlMin = 0x8007, kGlMax = 0x8008, kGlBlend = 0xBE2, kGlDepthTest = 0xB71, kGlScissorTest = 0xC11, kGlDepthClamp = 0x864F,
+        kGlNever = 0x200, kGlGreater = 0x204, kGlGequal = 0x206, kGlAlways = 0x207,
+        kGlTexture2D = 0xDE1, kGlTexture0 = 0x84C0, kGlRgba8 = 0x8058, kGlRgba16f = 0x881A, kGlRgba32f = 0x8814, kGlDepth32f = 0x8CAC,
+        kGlRgba = 0x1908, kGlByte = 0x1401, kGlFloat = 0x1406, kGlFramebuffer = 0x8D40, kGlColor0 = 0x8CE0, kGlDepth0 = 0x8D00,
+        kGlColor = 0x1800, kGlDepth = 0x1801, kGlArrayBuffer = 0x8892, kGlStreamDraw = 0x88E0,
+    };
+
+    void *g_hdWindow = nullptr;
+    int g_hdScale = 0;
+
+    // Pictures handed to the window's thread.
+    std::mutex g_hdFrameMutex;
+    struct HdPicture
+    {
+        GSHdFrame frame;
+        void *fence = nullptr;
+    };
+    std::array<HdPicture, 4> g_hdPictures;
+    int g_hdLatest = -1, g_hdShown = -1, g_hdBefore = -1;
+
+    const char *kHdVertex = R"(#version 330 core
+layout(location=0) in vec4 pos;   // x, y (PS2 pixels), depth 0..1, fog 0..255
+layout(location=1) in vec4 col;   // 0..255
+layout(location=2) in vec3 stq;
+layout(location=3) in vec4 bounds;
+uniform vec4 u[9];
+noperspective out vec4 c; noperspective out vec3 t; noperspective out float f; flat out vec4 lim;
+#ifdef SHADER_DEPTH
+noperspective out float z;
+#define DEPTH 0.0
+#else
+#define DEPTH pos.z
+#endif
+void main(){ gl_Position=vec4(pos.xy*u[0].xy-1.0,DEPTH,1.0); c=col; t=stq; f=pos.w; lim=bounds;
+#ifdef SHADER_DEPTH
+  z=pos.z;
+#endif
+}
+)";
+    // u[0] 2/target size | u[1] texture size, texel mode, filter | u[2] wrap modes, tfx, tcc | u[3] region limits
+    // u[4] fog colour, fog on | u[5] alpha test, reference, invert, force alpha bit | u[6] source factor constants, dest factor constants, factor source, fix
+    // u[7] textured, palette scale of target textures, 16-bit alpha, pabe
+    // u[8] letters: highest palette alpha (0 = not letters), colour
+    const char *kHdFragment = R"(#version 330 core
+uniform vec4 u[9];
+uniform sampler2D tex;
+noperspective in vec4 c; noperspective in vec3 t; noperspective in float f; flat in vec4 lim;
+#ifdef SHADER_DEPTH
+noperspective in float z;
+#endif
+layout(location=0,index=0) out vec4 o0; layout(location=0,index=1) out vec4 o1;
+int wrap(int v,int size,int mode,int lo,int hi){
+  if(mode==0) return v&(size-1);
+  if(mode==1) return clamp(v,0,size-1);
+  if(mode==2) return min(max(v,lo),hi);
+  return (v&lo)|hi; }
+vec4 fetch(int x,int y){
+  ivec2 p=ivec2(wrap(x,int(u[1].x),int(u[2].x),int(u[3].x),int(u[3].y)),wrap(y,int(u[1].y),int(u[2].y),int(u[3].z),int(u[3].w)));
+  if(u[7].y>0.0){ int k=int(u[7].y); vec4 v=texelFetch(tex,p*k+k/2,0); return vec4(clamp(v.rgb,0.0,1.0)*255.0,u[5].w>1.5?u[7].z:v.a*128.0); }
+  return texelFetch(tex,p,0)*255.0; }
+// Letters are small pictures of coverage, some with a black shadow. The outline is where the letter's own
+// coverage crosses one half: find it between the texels with a cubic and draw it one real pixel wide.
+vec2 cover(ivec2 i){ vec4 v=fetch(int(clamp(float(i.x)+0.5,lim.x,lim.z)),int(clamp(float(i.y)+0.5,lim.y,lim.w)));
+  float a=v.a/u[8].x; return vec2(a*dot(v.rgb,u[8].yzw)/dot(u[8].yzw,u[8].yzw),a); }
+vec4 cubic(float x){ return vec4(((-0.5*x+1.0)*x-0.5)*x,(1.5*x-2.5)*x*x+1.0,((-1.5*x+2.0)*x+0.5)*x,(0.5*x-0.5)*x*x); }
+vec4 slope(float x){ return vec4((-1.5*x+2.0)*x-0.5,(4.5*x-5.0)*x,(-4.5*x+4.0)*x+0.5,(1.5*x-1.0)*x); }
+vec4 letter(vec2 uv){
+  vec2 p=uv-0.5; ivec2 i=ivec2(floor(p)); vec2 w=p-vec2(i);
+  vec4 wx=cubic(w.x),wy=cubic(w.y),gx=slope(w.x),gy=slope(w.y); vec2 a=vec2(0.0); vec2 g=vec2(0.0);
+  for(int y=0;y<4;++y){ vec2 r=vec2(0.0); float d=0.0;
+    for(int x=0;x<4;++x){ vec2 v=cover(i+ivec2(x-1,y-1)); r+=v*wx[x]; d+=v.x*gx[x]; }
+    a+=r*wy[y]; g+=vec2(d*wy[y],r.x*gy[y]); }
+  vec2 d=vec2(abs(dFdx(uv.x))+abs(dFdy(uv.x)),abs(dFdx(uv.y))+abs(dFdy(uv.y)));
+  float body=clamp(0.5+(a.x-0.58)/max(length(g*d),0.12),0.0,1.0);
+  float all=clamp(max(a.y,body),0.0,1.0);
+  return vec4(u[8].yzw*(body/max(all,0.001)),all*u[8].x); }
+void main(){
+#ifdef SHADER_DEPTH
+  gl_FragDepth=z;
+#endif
+  vec4 s=clamp(c,0.0,255.0);
+  if(u[7].x>0.5){
+    vec2 uv;
+    if(u[1].z>0.5) uv=t.xy; else { float q=abs(t.z)>1.0e-8?t.z:1.0; uv=t.xy/q*u[1].xy; }
+    uv=clamp(uv,lim.xy,lim.zw);
+    vec4 x;
+    if(u[7].y>0.0&&u[1].w>0.5){ vec4 v=texture(tex,uv*u[7].y/vec2(textureSize(tex,0))); x=vec4(clamp(v.rgb,0.0,1.0)*255.0,u[5].w>1.5?u[7].z:v.a*128.0); }
+    else if(u[8].x>0.0) x=letter(uv);
+    else if(u[1].w>0.5){ vec2 p=uv-0.5; ivec2 i=ivec2(floor(p)); vec2 w=p-vec2(i);
+      x=mix(mix(fetch(i.x,i.y),fetch(i.x+1,i.y),w.x),mix(fetch(i.x,i.y+1),fetch(i.x+1,i.y+1),w.x),w.y); }
+    else x=fetch(int(uv.x),int(uv.y));
+    int m=int(u[2].z); bool ta=u[2].w>0.5; vec4 v=s;
+    if(m==0){ s.rgb=min(x.rgb*v.rgb/128.0,255.0); s.a=ta?min(x.a*v.a/128.0,255.0):v.a; }
+    else if(m==1){ s.rgb=x.rgb; s.a=ta?x.a:v.a; }
+    else { s.rgb=min(x.rgb*v.rgb/128.0+v.a,255.0); s.a=ta?(m==2?min(x.a+v.a,255.0):x.a):v.a; }
+  }
+  float a=floor(s.a+0.01);
+  int test=int(u[5].x);
+  if(test!=1){
+    float r=u[5].y;
+    bool ok=test==0?false:test==2?a<r:test==3?a<=r:test==4?a==r:test==5?a>=r:test==6?a>r:a!=r;
+    if(ok==(u[5].z>0.5)) discard;
+  }
+  if(u[4].w>0.5){ float g=clamp(f,0.0,255.0); s.rgb=(s.rgb*g+u[4].rgb*(255.0-g))/255.0; }
+  float wa=a;
+  if(mod(u[5].w,2.0)>0.5&&wa<128.0) wa+=128.0;
+  // Factors are k0 + k1*C, with C the source alpha or the fixed value.
+  float C=u[6].w<0.0?a/128.0:u[6].w/128.0;
+  vec4 k=u[6]; float ks=1.0,kd=0.0;
+  if(k.z>-90.0){ ks=float(int(k.x)/4)-1.0+(float(int(k.x)%4)-1.0)*C; kd=float(int(k.y)/4)-1.0+(float(int(k.y)%4)-1.0)*C; }
+  if(u[7].w>0.5&&a<128.0){ ks=1.0; kd=0.0; }
+  o0=vec4(s.rgb/255.0*ks,wa/128.0); o1=vec4(vec3(kd),1.0);
+}
+)";
+    const char *kHdQuad = R"(#version 330 core
+uniform vec4 r[3]; // destination in clip space, source in 0..1
+out vec2 uv;
+void main(){ vec2 p=vec2(gl_VertexID==1||gl_VertexID>=4?1:0,gl_VertexID==2||gl_VertexID==3||gl_VertexID==5?1:0);
+  if(gl_VertexID==3) p=vec2(0,1); if(gl_VertexID==4) p=vec2(1,0);
+  gl_Position=vec4(mix(r[0].xy,r[0].zw,p),0.0,1.0); uv=mix(r[1].xy,r[1].zw,p); }
+)";
+    // r[2].x: 0 colour to target, 1 colour out of target, 2 value to depth, 3 depth out, 4 white (clamp pass), 5 picture
+    const char *kHdQuadFragment = R"(#version 330 core
+uniform vec4 r[3]; uniform sampler2D tex; in vec2 uv; layout(location=0) out vec4 o;
+void main(){ int m=int(r[2].x); vec4 v=m==4?vec4(r[2].y):texture(tex,uv); gl_FragDepth=0.0;
+  if(m==0) o=vec4(v.rgb,v.a*255.0/128.0);
+  else if(m==1) o=vec4(clamp(v.rgb,0.0,1.0),clamp(v.a*128.0/255.0,0.0,1.0));
+  else if(m==2) { gl_FragDepth=v.r; o=vec4(0); }
+  else if(m==5) o=vec4(clamp(v.rgb,0.0,1.0),r[2].y<0.0?clamp(v.a*256.0/255.0,0.0,1.0):r[2].y);
+  else o=v; }
+)";
+}
+
+bool gsHdPrepare(int scale)
+{
+    if (scale <= 0 || g_hdWindow)
+        return g_hdWindow != nullptr;
+    void *const current = glfwGetCurrentContext();
+    if (!current)
+        return false;
+    glfwDefaultWindowHints();
+    glfwWindowHint(0x00020004, 0);     // GLFW_VISIBLE
+    glfwWindowHint(0x00022002, 4);     // GLFW_CONTEXT_VERSION_MAJOR
+    glfwWindowHint(0x00022003, 5);     // GLFW_CONTEXT_VERSION_MINOR
+    glfwWindowHint(0x00022008, 0x00032001); // core profile
+    g_hdWindow = std::getenv("PS2X_GL41") ? nullptr : glfwCreateWindow(16, 16, "gs", nullptr, current);
+    if (!g_hdWindow)
+    {
+        glfwWindowHint(0x00022003, 1);
+        glfwWindowHint(0x00022006, 1); // GLFW_OPENGL_FORWARD_COMPAT, which macOS asks for
+        g_hdWindow = glfwCreateWindow(16, 16, "gs", nullptr, current);
+    }
+    if (g_hdWindow)
+    {
+        glfwMakeContextCurrent(g_hdWindow);
+        if (!gl.load())
+            g_hdWindow = nullptr;
+    }
+    glfwMakeContextCurrent(current);
+    g_hdScale = std::min(scale, 8);
+    std::fprintf(stderr, "[hd] %s, scale %d\n", g_hdWindow ? "drawing with the graphics card" : "not available, drawing with the processor", g_hdScale);
+    return g_hdWindow != nullptr;
+}
+
+void gsHdDisable()
+{
+    g_hdWindow = nullptr;
+}
+
+GSHdFrame gsHdAcquireFrame()
+{
+    std::lock_guard<std::mutex> lock(g_hdFrameMutex);
+    if (g_hdLatest < 0)
+        return {};
+    if (g_hdShown != g_hdLatest)
+        g_hdBefore = g_hdShown; // the card may still be reading it
+    g_hdShown = g_hdLatest;
+    HdPicture &picture = g_hdPictures[g_hdShown];
+    if (picture.fence)
+        gl.WaitSync(picture.fence, 0, ~0ull);
+    return picture.frame;
+}
+
+class GSHdRenderer
+{
+public:
+    static constexpr uint32_t kPages = 512u;
+
+    GSHdRenderer(uint8_t *vram, std::array<uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t), 64> read,
+                 std::array<void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 64> write)
+        : m_vram(vram), m_read(read), m_write(write), S(g_hdScale)
+    {
+        glfwMakeContextCurrent(g_hdWindow);
+        if (gl.ClipControl)
+            gl.ClipControl(0x8CA1, 0x935F); // lower left, depth 0..1
+        gl.Enable(kGlScissorTest);
+        gl.Enable(kGlDepthClamp);
+        gl.PixelStorei(0x0CF5, 4);
+        m_program = program(kHdVertex, kHdFragment);
+        m_uniform = gl.GetUniformLocation(m_program, "u");
+        m_quadProgram = program(kHdQuad, kHdQuadFragment);
+        m_quadUniform = gl.GetUniformLocation(m_quadProgram, "r");
+        gl.GenVertexArrays(1, &m_quadVao);
+        gl.GenVertexArrays(1, &m_vao);
+        gl.BindVertexArray(m_vao);
+        gl.GenBuffers(1, &m_vbo);
+        gl.BindBuffer(kGlArrayBuffer, m_vbo);
+        gl.BufferData(kGlArrayBuffer, kBufferBytes, nullptr, kGlStreamDraw);
+        const int sizes[4] = {4, 4, 3, 4}, offsets[4] = {0, 16, 20, 32};
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            gl.EnableVertexAttribArray(i);
+            gl.VertexAttribPointer(i, sizes[i], i == 1 ? kGlByte : kGlFloat, 0, sizeof(Vertex), reinterpret_cast<const void *>(size_t(offsets[i])));
+        }
+        invalidateAll(vram);
+    }
+
+    // Local memory was replaced or reset behind our back.
+    void invalidateAll(uint8_t *vram)
+    {
+        m_vram = vram;
+        for (uint32_t p = 0; p < kPages; ++p)
+            m_ver[p] = m_vramVer[p] = m_texVer[p] = ++m_clock;
+        m_verts.clear();
+    }
+
+    void draw(const GSPrimitiveBatch &batch, const uint32_t *clut, uint64_t clutKey)
+    {
+        const GSDrawState &s = batch.state;
+        const auto &c = s.context;
+        const bool indexed = s.prim.tme && (isFourBitIndexedPsm(c.tex0.psm) || isEightBitIndexedPsm(c.tex0.psm));
+        const auto &x = c.tex0;
+        const Key key{
+            c.frame.fbp | uint64_t(c.frame.fbw) << 16 | uint64_t(c.frame.psm) << 24 | uint64_t(c.frame.fbmsk) << 32,
+            c.zbuf.zbp | uint64_t(c.zbuf.psm) << 16 | uint64_t(c.zbuf.zmask) << 24 | uint64_t(c.fba & 1u) << 25 | uint64_t(s.pabe) << 26 | uint64_t(s.prim.tme) << 27 |
+                uint64_t(s.prim.fge) << 28 | uint64_t(s.prim.abe) << 29 | uint64_t(s.prim.fst) << 30 | uint64_t(s.linearFilter) << 31 | uint64_t(s.prim.type == GS_PRIM_SPRITE) << 32,
+            c.scissor.x0 | uint64_t(c.scissor.x1) << 16 | uint64_t(c.scissor.y0) << 32 | uint64_t(c.scissor.y1) << 48,
+            c.test,
+            s.prim.abe ? c.alpha : 0u,
+            s.prim.fge ? s.fogR | uint64_t(s.fogG) << 8 | uint64_t(s.fogB) << 16 : 0u,
+            s.prim.tme ? x.tbp0 | uint64_t(x.tbw) << 16 | uint64_t(x.psm) << 24 | uint64_t(x.tfx) << 32 | uint64_t(x.tcc) << 34 | uint64_t(s.textureWidth) << 36 | uint64_t(s.textureHeight) << 50 : 0u,
+            s.prim.tme ? c.clamp : 0u,
+            s.prim.tme ? s.texa.ta0 | uint64_t(s.texa.ta1) << 8 | uint64_t(s.texa.aem) << 16 : 0u,
+            indexed ? clutKey : 0u};
+        if (m_verts.empty() || key != m_key || m_verts.size() > 60000u)
+        {
+            flush();
+            m_key = key;
+            m_state = s;
+            m_box = {1 << 30, 1 << 30, -(1 << 30), -(1 << 30)};
+            m_uvMin = 1e9f;
+            m_maxU = m_maxV = 0.0f;
+            if (indexed)
+                std::memcpy(m_clut.data(), clut, sizeof(m_clut));
+        }
+        append(batch);
+    }
+
+    // Draws what is waiting.
+    void flush()
+    {
+        if (m_verts.empty())
+            return;
+        drawBatch();
+        m_verts.clear();
+        m_key = {};
+    }
+
+    void submit()
+    {
+        flush();
+        gl.Flush();
+    }
+
+    // The processor is about to read / change this rectangle of local memory.
+    void cpuRead(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, const char *why = "a read")
+    {
+        flush();
+        m_why = why;
+        m_whyBase = base, m_whyPsm = psm, m_whyRow = y1;
+        std::bitset<kPages> need;
+        eachPage(base, bw, psm, x0, y0, x1, y1, [&](uint32_t p) { need[p] = stale(p, readsTopByteOnly(psm)); });
+        fetchPages(need);
+    }
+    void cpuWrite(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+    {
+        flush();
+        // An upload laid out unlike the drawing found there starts new texture memory: what is left of the drawing
+        // around it is never shown, so it is dropped instead of being copied back.
+        eachPage(base, bw, psm, x0, y0, x1, y1, [&](uint32_t p)
+                 {
+                     if (!stale(p, readsTopByteOnly(psm)))
+                         return;
+                     const Target *t = holder(p);
+                     if (t && t->fbw != bw)
+                         m_ver[p] = m_vramVer[p] = m_texVer[p] = ++m_clock; });
+        cpuRead(base, bw, psm, x0, y0, x1, y1, "an upload");
+        eachPage(base, bw, psm, x0, y0, x1, y1, [&](uint32_t p)
+                 {
+                     m_texVer[p] = ++m_clock;
+                     if (m_vramVer[p] == m_ver[p]) // otherwise only the unused top byte changes under a 24-bit target
+                         m_ver[p] = m_vramVer[p] = m_clock; });
+    }
+    void readAll()
+    {
+        flush();
+        std::bitset<kPages> need;
+        for (uint32_t p = 0; p < kPages; ++p)
+            need[p] = stale(p, false);
+        fetchPages(need);
+    }
+
+    void present(const GSPresentationRequest &request)
+    {
+        flush();
+        const GSPmodeState pmode = decodePmode(request.pmode);
+        struct Circuit
+        {
+            bool on;
+            GSFrameReg frame;
+            GSDisplayReadOrigin origin;
+            uint32_t w, h;
+        } circuits[2];
+        const uint64_t fb[2] = {request.dispfb1, request.dispfb2}, display[2] = {request.display1, request.display2};
+        const bool enabled[2] = {pmode.enableCrt1, pmode.enableCrt2};
+        uint32_t w = 0, h = 0;
+        for (int i = 0; i < 2; ++i)
+        {
+            circuits[i].frame = decodeDisplayFrame(fb[i]);
+            circuits[i].origin = decodeDisplayReadOrigin(fb[i]);
+            decodeDisplaySize(display[i], circuits[i].w, circuits[i].h);
+            circuits[i].on = enabled[i] && hasDisplaySetup(display[i], circuits[i].frame);
+            if (circuits[i].on)
+                w = std::max(w, circuits[i].w), h = std::max(h, circuits[i].h);
+        }
+        ++m_frame;
+        if (w != 0u)
+        {
+            int slot = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_hdFrameMutex);
+                while (slot == g_hdLatest || slot == g_hdShown || slot == g_hdBefore)
+                    ++slot;
+            }
+            HdPicture &out = g_hdPictures[slot];
+            const int pw = int(w) * S, ph = int(h) * S;
+            if (out.frame.width != pw || out.frame.height != ph)
+            {
+                if (out.frame.texture)
+                    gl.DeleteTextures(1, &out.frame.texture);
+                out.frame.texture = texture(kGlRgba8, pw, ph, true);
+            }
+            const float bg[4] = {float(request.bgcolor & 255u) / 255.0f, float((request.bgcolor >> 8) & 255u) / 255.0f, float((request.bgcolor >> 16) & 255u) / 255.0f, 1.0f};
+            bindFbo(out.frame.texture, 0);
+            gl.ColorMask(1, 1, 1, 1);
+            gl.Scissor(0, 0, pw, ph);
+            gl.ClearBufferfv(kGlColor, 0, bg);
+            for (int i = 1; i >= 0; --i)
+            {
+                const Circuit &k = circuits[i];
+                if (!k.on || (i == 1 && circuits[0].on && pmode.slbg))
+                    continue;
+                Target &t = target(false, k.frame.fbp, std::max(k.frame.fbw, 1u), k.frame.psm, int(k.origin.y + k.h));
+                ensure(t, {int(k.origin.x), int(k.origin.y), int(k.origin.x + k.w) - 1, int(k.origin.y + k.h) - 1});
+                bindFbo(out.frame.texture, 0);
+                gl.Viewport(0, 0, pw, ph);
+                gl.Scissor(0, 0, pw, ph);
+                gl.Disable(kGlDepthTest);
+                gl.ColorMask(1, 1, 1, 0);
+                const bool mixes = i == 0 && circuits[1].on;
+                if (mixes)
+                {
+                    gl.Enable(kGlBlend);
+                    gl.BlendEquationSeparate(kGlAdd, kGlAdd);
+                    gl.BlendFuncSeparate(0x302, 0x303, kGlOne, kGlZero); // source alpha
+                }
+                else
+                    gl.Disable(kGlBlend);
+                quad(t.tex, {0, 0, float(k.w) / w, float(k.h) / h},
+                     {float(k.origin.x) / t.w, float(k.origin.y) / t.h, float(k.origin.x + k.w) / t.w, float(k.origin.y + k.h) / t.h}, 5, mixes ? (pmode.mmod ? pmode.alp / 255.0f : -1.0f) : 1.0f);
+            }
+            if (out.fence)
+                gl.DeleteSync(out.fence);
+            out.fence = gl.FenceSync(0x9117, 0);
+            gl.Flush();
+            out.frame.width = pw;
+            out.frame.height = ph;
+            out.frame.displayWidth = int(w);
+            out.frame.displayHeight = int(h);
+            out.frame.serial = m_frame;
+            std::lock_guard<std::mutex> lock(g_hdFrameMutex);
+            g_hdLatest = slot;
+        }
+        // Forget textures not used for a while.
+        if (m_frame % 64u == 0u)
+            for (auto it = m_textures.begin(); it != m_textures.end();)
+                if (it->second.used + (m_textureBytes > 768ull << 20 ? 30u : 600u) < m_frame)
+                {
+                    gl.DeleteTextures(1, &it->second.tex);
+                    m_textureBytes -= it->second.bytes;
+                    it = m_textures.erase(it);
+                }
+                else
+                    ++it;
+        static const bool stats = std::getenv("PS2X_HD_STATS") != nullptr;
+        if (stats && m_frame % 50u == 0u)
+        {
+            std::fprintf(stderr, "[hd] 50 frames: draws %u vertices %u | textures made %u (%.1f ms) alive %zu %.0f MB | readbacks %u (%.1f ms) loads %u fills %u clamps %u | odd %x | gl error %x\n",
+                         n.draws, n.vertices, n.textures, n.textureMs, m_textures.size(), m_textureBytes / 1048576.0, n.readbacks, n.readMs, n.loads, n.fills, n.clamps, n.odd, gl.GetError());
+            n = {};
+        }
+    }
+
+private:
+    struct Vertex
+    {
+        float x, y, z, fog;
+        uint8_t col[4];
+        float s, t, q;
+        float bounds[4];
+    };
+    static_assert(sizeof(Vertex) == 48);
+    static constexpr GLsize kBufferBytes = 16 << 20;
+    using Key = std::array<uint64_t, 10>;
+    struct Box
+    {
+        int x0, y0, x1, y1;
+    };
+    struct Target
+    {
+        bool depth = false;
+        uint32_t fbp = 0, fbw = 0, psm = 0;
+        int w = 0, h = 0; // PS2 pixels
+        unsigned tex = 0;
+        bool over = false; // additive drawing may have left values above 1
+        std::array<uint64_t, kPages> ver{};
+    };
+    struct Texture
+    {
+        unsigned tex = 0;
+        uint64_t bytes = 0, used = 0;
+    };
+    struct Content
+    {
+        uint64_t version = 0, hash = 0;
+    };
+
+    uint8_t *m_vram;
+    std::array<uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t), 64> m_read;
+    std::array<void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), 64> m_write;
+    int S;
+    unsigned m_program = 0, m_quadProgram = 0, m_vao = 0, m_quadVao = 0, m_vbo = 0;
+    int m_uniform = -1, m_quadUniform = -1;
+    GLsize m_offset = 0;
+    uint64_t m_clock = 0, m_frame = 0;
+    std::array<uint64_t, kPages> m_ver{}, m_vramVer{}, m_texVer{}, m_solidVer{};
+    std::array<uint64_t, kPages> m_early{}; // version of a page brought back before anyone asked
+    std::array<uint32_t, kPages> m_solid{}, m_solidMask{};
+    std::vector<std::unique_ptr<Target>> m_targets;
+    std::unordered_map<uint64_t, unsigned> m_fbos;
+    std::unordered_map<uint64_t, Texture> m_textures;
+    std::unordered_map<uint64_t, Content> m_contents;
+    uint64_t m_textureBytes = 0;
+    Key m_key{};
+    GSDrawState m_state{};
+    std::array<uint32_t, 256> m_clut{};
+    std::vector<Vertex> m_verts;
+    Box m_box{};
+    float m_uvMin = 0, m_maxU = 0, m_maxV = 0;
+    std::vector<uint32_t> m_pixels;
+    std::vector<float> m_floats;
+    unsigned m_copy = 0, m_small[2]{};
+    int m_copyW = 0, m_copyH = 0;
+    const char *m_why = "";
+    uint32_t m_whyBase = 0, m_whyPsm = 0, m_whyRow = 0;
+    struct
+    {
+        unsigned draws = 0, vertices = 0, textures = 0, readbacks = 0, loads = 0, fills = 0, clamps = 0, odd = 0;
+        double textureMs = 0, readMs = 0;
+    } n;
+
+    static double nowMs()
+    {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    static unsigned program(const char *vs, const char *fs)
+    {
+        const unsigned p = gl.CreateProgram();
+        for (auto [kind, body] : {std::pair{0x8B31u, vs}, {0x8B30u, fs}})
+        {
+            std::string source = body;
+            if (!gl.ClipControl)
+                source.insert(source.find('\n') + 1, "#define SHADER_DEPTH\n");
+            const char *const text = source.c_str();
+            const unsigned s = gl.CreateShader(kind);
+            gl.ShaderSource(s, 1, &text, nullptr);
+            gl.CompileShader(s);
+            int ok = 0;
+            gl.GetShaderiv(s, 0x8B81, &ok);
+            if (!ok)
+            {
+                char log[2048] = {};
+                gl.GetShaderInfoLog(s, sizeof(log), nullptr, log);
+                throw std::runtime_error(std::string("HD shader: ") + log);
+            }
+            gl.AttachShader(p, s);
+        }
+        gl.LinkProgram(p);
+        return p;
+    }
+
+    static unsigned texture(unsigned format, int w, int h, bool linear)
+    {
+        unsigned t = 0;
+        gl.GenTextures(1, &t);
+        gl.BindTexture(kGlTexture2D, t);
+        const bool depth = format == kGlDepth32f;
+        gl.TexImage2D(kGlTexture2D, 0, int(format), w, h, 0, depth ? 0x1902 : kGlRgba, format == kGlRgba8 ? kGlByte : kGlFloat, nullptr);
+        gl.TexParameteri(kGlTexture2D, 0x813D, 0); // one level
+        for (unsigned k : {0x2800u, 0x2801u})
+            gl.TexParameteri(kGlTexture2D, k, linear ? 0x2601 : 0x2600);
+        for (unsigned k : {0x2802u, 0x2803u})
+            gl.TexParameteri(kGlTexture2D, k, 0x812F); // clamp to edge
+        return t;
+    }
+
+    void bindFbo(unsigned color, unsigned depth)
+    {
+        unsigned &f = m_fbos[uint64_t(color) << 32 | depth];
+        if (!f)
+        {
+            gl.GenFramebuffers(1, &f);
+            gl.BindFramebuffer(kGlFramebuffer, f);
+        }
+        else
+            gl.BindFramebuffer(kGlFramebuffer, f);
+        // Attached every time: texture names can be reused after a delete.
+        gl.FramebufferTexture2D(kGlFramebuffer, kGlColor0, kGlTexture2D, color, 0);
+        gl.FramebufferTexture2D(kGlFramebuffer, kGlDepth0, kGlTexture2D, depth, 0);
+    }
+
+    // dst and src are fractions of the whole surface, top row first.
+    void quad(unsigned tex, std::array<float, 4> dst, std::array<float, 4> src, int mode, float extra = 0.0f)
+    {
+        const float r[12] = {dst[0] * 2 - 1, dst[1] * 2 - 1, dst[2] * 2 - 1, dst[3] * 2 - 1, src[0], src[1], src[2], src[3], float(mode), extra, 0, 0};
+        gl.UseProgram(m_quadProgram);
+        gl.BindVertexArray(m_quadVao);
+        gl.BindTexture(kGlTexture2D, tex);
+        gl.Uniform4fv(m_quadUniform, 3, r);
+        gl.DrawArrays(kGlTriangles, 0, 6);
+    }
+
+    template <typename F>
+    static void eachPage(uint32_t base, uint32_t bw, uint32_t psm, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, F &&f)
+    {
+        uint32_t ws = 6u, hs = 5u;
+        psmPageShift(psm, ws, hs);
+        const uint32_t stride = (bw * 64u) >> ws;
+        for (uint32_t y = y0 >> hs; y <= y1 >> hs; ++y)
+            for (uint32_t x = x0 >> ws; x <= x1 >> ws; ++x)
+            {
+                const uint32_t p = base / 32u + y * stride + x;
+                f(p % kPages);
+                if (base % 32u)
+                    f((p + 1u) % kPages);
+            }
+    }
+
+    static bool is24(uint32_t psm) { return psm == GS_PSM_CT24 || psm == GS_PSM_Z24; }
+    static float depthScale(uint32_t psm) { return psm == GS_PSM_Z32 ? 4294967296.0f : psm == GS_PSM_Z24 ? 16777216.0f : 65536.0f; }
+
+    Target *holder(uint32_t p)
+    {
+        for (auto &t : m_targets)
+            if (t->ver[p] == m_ver[p])
+                return t.get();
+        return nullptr;
+    }
+
+    // Local memory misses drawing in this page. A 24-bit target never changes the top bytes.
+    bool stale(uint32_t p, bool topOnly)
+    {
+        if (m_vramVer[p] == m_ver[p])
+            return false;
+        const Target *t = holder(p);
+        return t && !(topOnly && is24(t->psm));
+    }
+
+    Target &target(bool depth, uint32_t fbp, uint32_t fbw, uint32_t psm, int height)
+    {
+        const int h = height > 512 ? 1024 : 512;
+        for (size_t i = 0; i < m_targets.size(); ++i)
+        {
+            Target &t = *m_targets[i];
+            if (t.depth == depth && t.fbp == fbp && t.fbw == fbw && t.psm == psm && t.h >= h)
+            {
+                if (i)
+                    std::swap(m_targets[i], m_targets[i / 2]);
+                return t;
+            }
+        }
+        auto t = std::make_unique<Target>();
+        t->depth = depth;
+        t->fbp = fbp;
+        t->fbw = fbw;
+        t->psm = psm;
+        t->w = int(fbw) * 64;
+        t->h = h;
+        t->tex = texture(depth ? kGlDepth32f : kGlRgba16f, t->w * S, t->h * S, !depth);
+        std::fprintf(stderr, "[hd] target %s %x/%u/%u\n", depth ? "depth" : "colour", fbp, fbw, psm);
+        m_targets.push_back(std::move(t));
+        return *m_targets.back();
+    }
+
+    template <typename F>
+    static void eachTargetPage(const Target &t, Box b, F &&f)
+    {
+        uint32_t ws = 6u, hs = 5u;
+        psmPageShift(t.psm, ws, hs);
+        b.x0 = std::max(b.x0, 0), b.y0 = std::max(b.y0, 0), b.x1 = std::min(b.x1, t.w - 1), b.y1 = std::min(b.y1, t.h - 1);
+        for (int y = b.y0 >> hs; y <= b.y1 >> hs; ++y)
+            for (int x = b.x0 >> ws; x <= b.x1 >> ws; ++x)
+                f((t.fbp + uint32_t(y) * t.fbw + uint32_t(x)) % kPages, x, y, 1 << ws, 1 << hs);
+    }
+
+    // Brings local memory up to date for these pages.
+    void fetchPages(std::bitset<kPages> need)
+    {
+        if (need.none())
+            return;
+        // Each copy waits for the card, and textures are sent one after another: take the drawing that follows at once.
+        for (auto &held : m_targets)
+        {
+            bool run = false;
+            for (uint32_t i = 0, count = held->fbw * uint32_t(held->h) / 32u; i < count; ++i)
+            {
+                const uint32_t p = (held->fbp + i) % kPages;
+                run = m_vramVer[p] != m_ver[p] && held->ver[p] == m_ver[p] && (run || need[p]);
+                if (run && !need[p])
+                {
+                    need[p] = true;
+                    m_early[p] = m_ver[p];
+                }
+            }
+        }
+        static const bool trace = std::getenv("PS2X_HD_TRACE") != nullptr;
+        if (trace)
+        {
+            std::string list;
+            for (uint32_t p = 0; p < kPages; ++p)
+                if (need[p])
+                    list += (list.empty() ? "" : ",") + std::to_string(p);
+            std::fprintf(stderr, "[hd] frame %llu reads back for %s (block %x format %u rows %u): pages %.80s\n", (unsigned long long)m_frame, m_why, m_whyBase, m_whyPsm, m_whyRow, list.c_str());
+        }
+        const double start = nowMs();
+        for (auto &held : m_targets)
+        {
+            Target &t = *held;
+            Box b{1 << 30, 1 << 30, -1, -1};
+            eachTargetPage(t, {0, 0, t.w - 1, t.h - 1}, [&](uint32_t p, int x, int y, int pw, int ph)
+                           {
+                               if (need[p] && m_vramVer[p] != m_ver[p] && t.ver[p] == m_ver[p])
+                                   b = {std::min(b.x0, x * pw), std::min(b.y0, y * ph), std::max(b.x1, x * pw + pw - 1), std::max(b.y1, y * ph + ph - 1)}; });
+            if (b.x1 < 0)
+                continue;
+            unsigned &small = m_small[t.depth];
+            if (!small)
+                small = texture(t.depth ? kGlRgba32f : kGlRgba8, 1024, 1024, false);
+            const int w = b.x1 - b.x0 + 1, h = b.y1 - b.y0 + 1;
+            gl.BindFramebuffer(kGlFramebuffer, 0);
+            bindFbo(small, 0);
+            gl.Viewport(0, 0, w, h);
+            gl.Scissor(0, 0, w, h);
+            gl.Disable(kGlBlend);
+            gl.Disable(kGlDepthTest);
+            gl.ColorMask(1, 1, 1, 1);
+            quad(t.tex, {0, 0, 1, 1}, {float(b.x0) / t.w, float(b.y0) / t.h, float(b.x1 + 1) / t.w, float(b.y1 + 1) / t.h}, t.depth ? 3 : 1);
+            if (t.depth)
+                m_floats.resize(size_t(w) * h * 4);
+            else
+                m_pixels.resize(size_t(w) * h);
+            gl.ReadPixels(0, 0, w, h, kGlRgba, t.depth ? kGlFloat : kGlByte, t.depth ? static_cast<void *>(m_floats.data()) : m_pixels.data());
+            const uint32_t base = GSInternal::framePageBaseToBlock(t.fbp);
+            const bool sixteen = !t.depth && (t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S);
+            const double scale = depthScale(t.psm), top = scale - 1.0;
+            eachTargetPage(t, b, [&](uint32_t p, int px, int py, int pw, int ph)
+                           {
+                               if (!need[p] || m_vramVer[p] == m_ver[p] || t.ver[p] != m_ver[p])
+                                   return;
+                               for (int y = py * ph; y < py * ph + ph; ++y)
+                                   for (int x = px * pw; x < px * pw + pw; ++x)
+                                   {
+                                       const size_t at = size_t(y - b.y0) * w + (x - b.x0);
+                                       uint32_t v = t.depth ? uint32_t(std::min(double(m_floats[at * 4]) * scale, top)) : m_pixels[at];
+                                       if (sixteen)
+                                           v = Rgba8888ToRgba5551(v);
+                                       m_write[t.psm & 63u](m_vram, base, t.fbw, uint32_t(x), uint32_t(y), v);
+                                   }
+                               m_vramVer[p] = m_ver[p];
+                               m_texVer[p] = ++m_clock; });
+            ++n.readbacks;
+        }
+        n.readMs += nowMs() - start;
+    }
+
+    // Makes the target hold the newest content of this area.
+    void ensure(Target &t, Box area)
+    {
+        std::bitset<kPages> need;
+        bool any = false;
+        eachTargetPage(t, area, [&](uint32_t p, int, int, int, int)
+                       {
+                           if (t.ver[p] != m_ver[p])
+                           {
+                               any = true;
+                               need[p] = m_vramVer[p] != m_ver[p]; } });
+        if (!any)
+            return;
+        m_why = "another target";
+        fetchPages(need);
+        struct Fill
+        {
+            Box b;
+            uint32_t value;
+        };
+        std::vector<Fill> fills;
+        Box load{1 << 30, 1 << 30, -1, -1};
+        std::vector<Box> pages;
+        const uint32_t used = is24(t.psm) ? 0xFFFFFFu : 0xFFFFFFFFu;
+        const bool wide = t.psm == GS_PSM_CT32 || t.psm == GS_PSM_Z32 || is24(t.psm);
+        eachTargetPage(t, area, [&](uint32_t p, int x, int y, int pw, int ph)
+                       {
+                           if (t.ver[p] == m_ver[p])
+                               return;
+                           t.ver[p] = m_ver[p];
+                           const Box b{x * pw, y * ph, x * pw + pw - 1, y * ph + ph - 1};
+                           if (wide && m_solidVer[p] == m_ver[p] && (m_solidMask[p] & used) == used)
+                           {
+                               const uint32_t v = m_solid[p] & used;
+                               if (!fills.empty() && fills.back().value == v && fills.back().b.y0 == b.y0 && fills.back().b.x1 + 1 == b.x0)
+                                   fills.back().b.x1 = b.x1;
+                               else
+                                   fills.push_back({b, v});
+                               return;
+                           }
+                           pages.push_back(b);
+                           load = {std::min(load.x0, b.x0), std::min(load.y0, b.y0), std::max(load.x1, b.x1), std::max(load.y1, b.y1)}; });
+        bindFbo(t.depth ? 0 : t.tex, t.depth ? t.tex : 0);
+        gl.ColorMask(1, 1, 1, 1);
+        gl.DepthMask(1);
+        for (size_t i = 0; i < fills.size(); ++i)
+        {
+            Fill f = fills[i];
+            while (i + 1 < fills.size() && fills[i + 1].value == f.value && fills[i + 1].b.x0 == f.b.x0 && fills[i + 1].b.x1 == f.b.x1 && fills[i + 1].b.y0 == f.b.y1 + 1)
+                f.b.y1 = fills[++i].b.y1;
+            gl.Scissor(f.b.x0 * S, f.b.y0 * S, (f.b.x1 - f.b.x0 + 1) * S, (f.b.y1 - f.b.y0 + 1) * S);
+            const uint32_t v = f.value;
+            const float value[4] = {t.depth ? float(v) / depthScale(t.psm) : float(v & 255u) / 255.0f, float((v >> 8) & 255u) / 255.0f, float((v >> 16) & 255u) / 255.0f,
+                                    is24(t.psm) ? 1.0f : float(v >> 24) / 128.0f};
+            gl.ClearBufferfv(t.depth ? kGlDepth : kGlColor, 0, value);
+            ++n.fills;
+        }
+        if (pages.empty())
+            return;
+        ++n.loads;
+        const int w = load.x1 - load.x0 + 1, h = load.y1 - load.y0 + 1;
+        const uint32_t base = GSInternal::framePageBaseToBlock(t.fbp);
+        const bool sixteen = !wide && !t.depth;
+        if (t.depth)
+            m_floats.assign(size_t(w) * h * 4, 0.0f);
+        else
+            m_pixels.assign(size_t(w) * h, 0u);
+        for (const Box &b : pages)
+            for (int y = b.y0; y <= b.y1; ++y)
+                for (int x = b.x0; x <= b.x1; ++x)
+                {
+                    const size_t at = size_t(y - load.y0) * w + (x - load.x0);
+                    uint32_t v = m_read[t.psm & 63u](m_vram, base, t.fbw, uint32_t(x), uint32_t(y));
+                    if (t.depth)
+                        m_floats[at * 4] = float(v) / depthScale(t.psm);
+                    else
+                        m_pixels[at] = sixteen ? Rgba5551ToRgba8888(static_cast<u16>(v)) : is24(t.psm) ? (v | 0x80000000u) : v;
+                }
+        unsigned temp = texture(t.depth ? kGlRgba32f : kGlRgba8, w, h, !t.depth);
+        gl.TexSubImage2D(kGlTexture2D, 0, 0, 0, w, h, kGlRgba, t.depth ? kGlFloat : kGlByte, t.depth ? static_cast<const void *>(m_floats.data()) : m_pixels.data());
+        gl.Disable(kGlBlend);
+        gl.Viewport(0, 0, t.w * S, t.h * S);
+        if (t.depth)
+        {
+            gl.Enable(kGlDepthTest);
+            gl.DepthFunc(kGlAlways);
+        }
+        else
+            gl.Disable(kGlDepthTest);
+        for (const Box &b : pages)
+        {
+            gl.Scissor(b.x0 * S, b.y0 * S, (b.x1 - b.x0 + 1) * S, (b.y1 - b.y0 + 1) * S);
+            quad(temp, {float(load.x0) / t.w, float(load.y0) / t.h, float(load.x1 + 1) / t.w, float(load.y1 + 1) / t.h}, {0, 0, 1, 1}, t.depth ? 2 : 0);
+        }
+        gl.DeleteTextures(1, &temp);
+    }
+
+    void append(const GSPrimitiveBatch &batch)
+    {
+        const GSDrawState &s = batch.state;
+        const auto &c = s.context;
+        const float zs = 1.0f / depthScale(c.zbuf.psm);
+        const float tw = float(s.textureWidth), th = float(s.textureHeight);
+        auto make = [&](const GSVertex &v, const GSVertex &color, float x, float y)
+        {
+            Vertex o;
+            o.x = x;
+            o.y = y;
+            o.z = float(v.z * double(zs));
+            o.fog = v.fog;
+            o.col[0] = color.r, o.col[1] = color.g, o.col[2] = color.b, o.col[3] = color.a;
+            if (s.prim.fst)
+                o.s = v.u / 16.0f, o.t = v.v / 16.0f, o.q = 1.0f;
+            else
+                o.s = v.s, o.t = v.t, o.q = v.q;
+            o.bounds[0] = o.bounds[1] = -1e9f;
+            o.bounds[2] = o.bounds[3] = 1e9f;
+            return o;
+        };
+        auto cover = [&](float x0, float y0, float x1, float y1)
+        {
+            m_box.x0 = std::min(m_box.x0, int(std::floor(std::max(x0, -8192.0f))));
+            m_box.y0 = std::min(m_box.y0, int(std::floor(std::max(y0, -8192.0f))));
+            m_box.x1 = std::max(m_box.x1, int(std::ceil(std::min(x1, 8192.0f))));
+            m_box.y1 = std::max(m_box.y1, int(std::ceil(std::min(y1, 8192.0f))));
+        };
+        const GSVertex *v = batch.vertices.data();
+        if (batch.vertexCount == 3u)
+        {
+            const float ox = float(c.xyoffset.ofx >> 4), oy = float(c.xyoffset.ofy >> 4);
+            Vertex o[3];
+            for (int i = 0; i < 3; ++i)
+            {
+                o[i] = make(v[i], s.prim.iip ? v[i] : v[2], v[i].x - ox, v[i].y - oy);
+                m_verts.push_back(o[i]);
+                if (s.prim.fst)
+                    m_uvMin = std::min({m_uvMin, o[i].s, o[i].t}), m_maxU = std::max(m_maxU, o[i].s), m_maxV = std::max(m_maxV, o[i].t);
+            }
+            cover(std::min({o[0].x, o[1].x, o[2].x}), std::min({o[0].y, o[1].y, o[2].y}), std::max({o[0].x, o[1].x, o[2].x}), std::max({o[0].y, o[1].y, o[2].y}));
+            return;
+        }
+        const int ox = c.xyoffset.ofx >> 4, oy = c.xyoffset.ofy >> 4;
+        if (batch.vertexCount == 2u && s.prim.type == GS_PRIM_SPRITE)
+        {
+            // Whole pixels, as the processor renderer draws them: 2D pictures are made of touching sprites.
+            float x0 = float(int(v[0].x) - ox), y0 = float(int(v[0].y) - oy), x1 = float(int(v[1].x) - ox), y1 = float(int(v[1].y) - oy);
+            float u0, v0, u1, v1;
+            if (s.prim.fst)
+                u0 = float(v[0].u >> 4), v0 = float(v[0].v >> 4), u1 = float(v[1].u >> 4), v1 = float(v[1].v >> 4);
+            else
+            {
+                const float q0 = fabsQ(v[0].q), q1 = fabsQ(v[1].q);
+                u0 = v[0].s / q0 * tw, v0 = v[0].t / q0 * th, u1 = v[1].s / q1 * tw, v1 = v[1].t / q1 * th;
+            }
+            if (x1 < x0)
+                std::swap(x0, x1);
+            if (y1 < y0)
+                std::swap(y0, y1);
+            x1 = std::max(x1, x0 + 1.0f);
+            y1 = std::max(y1, y0 + 1.0f);
+            if (!s.prim.tme && fillPages(batch, {int(x0), int(y0), int(x1) - 1, int(y1) - 1}))
+                return;
+            Vertex o = make(v[1], v[1], x0, y0);
+            if (!s.prim.fst)
+                o.q = 1.0f;
+            // Bilinear samples stay inside the sprite's own texels, or neighbours in the atlas would bleed in.
+            auto limits = [](float a, float b, float &lo, float &hi)
+            {
+                lo = std::min(a, b) + 0.5f, hi = std::max(a, b) - 0.5f;
+                if (lo > hi)
+                    lo = hi = (a + b) * 0.5f;
+            };
+            if (s.linearFilter || isFourBitIndexedPsm(c.tex0.psm))
+                limits(u0, u1, o.bounds[0], o.bounds[2]), limits(v0, v1, o.bounds[1], o.bounds[3]);
+            const float su = s.prim.fst ? 1.0f : 1.0f / tw, sv = s.prim.fst ? 1.0f : 1.0f / th;
+            auto corner = [&](bool right, bool bottom)
+            {
+                o.x = right ? x1 : x0, o.y = bottom ? y1 : y0;
+                o.s = (right ? u1 : u0) * su, o.t = (bottom ? v1 : v0) * sv;
+                m_verts.push_back(o);
+            };
+            corner(0, 0), corner(1, 0), corner(0, 1), corner(0, 1), corner(1, 0), corner(1, 1);
+            m_uvMin = std::min({m_uvMin, u0, v0, u1, v1});
+            m_maxU = std::max({m_maxU, u0, u1});
+            m_maxV = std::max({m_maxV, v0, v1});
+            cover(x0, y0, x1, y1);
+            return;
+        }
+        // Points and lines: one PS2 pixel thick.
+        const GSVertex &a = v[0], &b = v[batch.vertexCount - 1u];
+        float ax = float(int(a.x) - ox) + 0.5f, ay = float(int(a.y) - oy) + 0.5f, bx = float(int(b.x) - ox) + 0.5f, by = float(int(b.y) - oy) + 0.5f;
+        const bool flat = std::fabs(bx - ax) >= std::fabs(by - ay);
+        const float nx = flat ? 0.0f : 0.5f, ny = flat ? 0.5f : 0.0f;
+        if (flat)
+            (ax <= bx ? ax : bx) -= 0.5f, (ax <= bx ? bx : ax) += 0.5f;
+        else
+            (ay <= by ? ay : by) -= 0.5f, (ay <= by ? by : ay) += 0.5f;
+        const GSVertex &ca = s.prim.iip ? a : b;
+        const Vertex o[4] = {make(a, ca, ax - nx, ay - ny), make(a, ca, ax + nx, ay + ny), make(b, b, bx - nx, by - ny), make(b, b, bx + nx, by + ny)};
+        for (int i : {0, 1, 2, 2, 1, 3})
+            m_verts.push_back(o[i]);
+        m_uvMin = -1.0f;
+        cover(std::min(ax, bx) - 1, std::min(ay, by) - 1, std::max(ax, bx) + 1, std::max(ay, by) + 1);
+    }
+
+    // A plain sprite over whole pages (screen and depth clears) only records the value: the page takes it when
+    // it is next used, in whichever format. The game clears depth by drawing colour over the depth buffer.
+    bool fillPages(const GSPrimitiveBatch &batch, Box b)
+    {
+        const GSDrawState &s = batch.state;
+        const auto &c = s.context;
+        const uint32_t mask = c.frame.fbmsk;
+        if (!m_verts.empty() || s.prim.abe || s.prim.fge || (c.test & 1u) || ((c.test >> 14) & 1u) || ((c.test >> 17) & 3u) != 1u ||
+            !(c.frame.psm == GS_PSM_CT32 || c.frame.psm == GS_PSM_CT24) || !(mask == 0u || mask == 0xFF000000u) || !(c.zbuf.zmask || c.zbuf.psm == GS_PSM_Z24 || c.zbuf.psm == GS_PSM_Z32))
+            return false;
+        b = {std::max<int>(b.x0, c.scissor.x0), std::max<int>(b.y0, c.scissor.y0), std::min<int>(b.x1, c.scissor.x1), std::min<int>(b.y1, c.scissor.y1)};
+        if (b.x0 > b.x1 || b.y0 > b.y1)
+            return true;
+        if (b.x0 % 64 || b.y0 % 32 || (b.x1 + 1) % 64 || (b.y1 + 1) % 32)
+            return false;
+        const GSVertex &v = batch.vertices[1];
+        const uint32_t keep = (mask | (c.frame.psm == GS_PSM_CT24 ? 0xFF000000u : 0u));
+        const uint32_t color = pack32(v.r, v.g, v.b, (c.fba & 1u) ? (v.a | 0x80u) : v.a);
+        const uint32_t bw = std::max(c.frame.fbw, 1u);
+        bool ok = true;
+        // Masked alpha needs the newest alpha in local memory.
+        if (keep)
+            eachPage(GSInternal::framePageBaseToBlock(c.frame.fbp), bw, 0u, b.x0, b.y0, b.x1, b.y1, [&](uint32_t p) { ok &= !stale(p, true); });
+        if (!ok)
+            return false;
+        auto fill = [&](uint32_t base, uint32_t value, uint32_t kept)
+        {
+            eachPage(GSInternal::framePageBaseToBlock(base), bw, 0u, b.x0, b.y0, b.x1, b.y1, [&](uint32_t p)
+                     {
+                         uint32_t *words = reinterpret_cast<uint32_t *>(m_vram + p * 8192u);
+                         if (m_solidVer[p] != m_ver[p] || m_vramVer[p] != m_ver[p] || ((m_solid[p] ^ value) & ~kept) || (~kept & ~m_solidMask[p]))
+                             for (int i = 0; i < 2048; ++i)
+                                 words[i] = (words[i] & kept) | (value & ~kept);
+                         m_solid[p] = value;
+                         m_solidMask[p] = ~kept;
+                         m_ver[p] = m_vramVer[p] = m_solidVer[p] = m_texVer[p] = ++m_clock; });
+        };
+        fill(c.frame.fbp, color, keep);
+        if (!c.zbuf.zmask)
+            fill(c.zbuf.zbp, uint32_t(v.z), c.zbuf.psm == GS_PSM_Z24 ? 0xFF000000u : 0u);
+        return true;
+    }
+
+public:
+    static uint64_t mix(uint64_t h, uint64_t v)
+    {
+        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+        return h ^ (h >> 29);
+    }
+private:
+    static uint64_t hashBytes(const uint8_t *p, size_t bytes)
+    {
+        uint64_t h[4] = {1, 2, 3, 4};
+        for (size_t i = 0; i < bytes; i += 32)
+            for (int k = 0; k < 4; ++k)
+            {
+                uint64_t v;
+                std::memcpy(&v, p + i + k * 8, 8);
+                h[k] = (h[k] ^ v) * 0x9E3779B97F4A7C15ull;
+                h[k] ^= h[k] >> 32;
+            }
+        return mix(mix(h[0], h[1]), mix(h[2], h[3]));
+    }
+
+    // Hash of the 256-byte blocks a texture covers.
+    uint64_t contentHash(uint32_t tbp, uint32_t tbw, uint32_t psm, uint32_t w, uint32_t h)
+    {
+        static const uint8_t t32[4][8] = {{0, 1, 4, 5, 16, 17, 20, 21}, {2, 3, 6, 7, 18, 19, 22, 23}, {8, 9, 12, 13, 24, 25, 28, 29}, {10, 11, 14, 15, 26, 27, 30, 31}};
+        static const uint8_t t16[8][4] = {{0, 2, 8, 10}, {1, 3, 9, 11}, {4, 6, 12, 14}, {5, 7, 13, 15}, {16, 18, 24, 26}, {17, 19, 25, 27}, {20, 22, 28, 30}, {21, 23, 29, 31}};
+        uint64_t hash = 0;
+        const bool like32 = psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_T8 || readsTopByteOnly(psm), like16 = psm == GS_PSM_T4 || psm == GS_PSM_CT16;
+        if (!like32 && !like16)
+        {
+            eachPage(tbp, tbw, psm, 0, 0, w - 1, h - 1, [&](uint32_t p) { hash = mix(hash, hashBytes(m_vram + p * 8192u, 8192u)); });
+            return hash;
+        }
+        uint32_t ws = 6u, hs = 5u;
+        psmPageShift(psm, ws, hs);
+        const uint32_t stride = (tbw * 64u) >> ws, bw = (1u << ws) / (like32 ? 8u : 4u), bh = (1u << hs) / (like32 ? 4u : 8u);
+        for (uint32_t y = 0; y < h; y += bh)
+            for (uint32_t x = 0; x < w; x += bw)
+            {
+                const uint32_t bx = (x & ((1u << ws) - 1u)) / bw, by = (y & ((1u << hs) - 1u)) / bh;
+                const uint32_t block = tbp + ((y >> hs) * stride + (x >> ws)) * 32u + (like32 ? t32[by][bx] : t16[by][bx]);
+                hash = mix(hash, hashBytes(m_vram + (block % 16384u) * 256u, 256u));
+            }
+        return hash;
+    }
+
+    // The GL texture for the current batch; scaled is set when it is a copy of a render target.
+    unsigned batchTexture(bool &scaled)
+    {
+        scaled = false;
+        const GSDrawState &s = m_state;
+        const auto &c = s.context;
+        const auto &x = c.tex0;
+        uint32_t w = uint32_t(std::max<int>(s.textureWidth, 1)), h = uint32_t(std::max<int>(s.textureHeight, 1));
+        const bool regionU = (c.clamp & 2u) != 0u, regionV = ((c.clamp >> 2) & 2u) != 0u;
+        // Only the part in use: movies sit in a corner of a 1024 x 1024 texture.
+        if ((s.prim.fst || s.prim.type == GS_PRIM_SPRITE) && m_uvMin >= 1.0f - 1.0f * (s.prim.type == GS_PRIM_SPRITE))
+        {
+            w = std::min(w, (uint32_t(m_maxU) + 64u) & ~63u);
+            h = std::min(h, (uint32_t(m_maxV) + 64u) & ~63u);
+        }
+        if (regionU)
+            w = std::min<uint32_t>(1024u, ((c.clamp & 1u) ? (((c.clamp >> 4) & 0x3FFu) | ((c.clamp >> 14) & 0x3FFu)) : ((c.clamp >> 14) & 0x3FFu)) + 1u);
+        if (regionV)
+            h = std::min<uint32_t>(1024u, (((c.clamp >> 2) & 1u) ? (((c.clamp >> 24) & 0x3FFu) | ((c.clamp >> 34) & 0x3FFu)) : ((c.clamp >> 34) & 0x3FFu)) + 1u);
+
+        std::bitset<kPages> need;
+        eachPage(x.tbp0, x.tbw, x.psm, 0, 0, w - 1, h - 1, [&](uint32_t p) { need[p] = stale(p, readsTopByteOnly(x.psm)) || (m_early[p] == m_ver[p] && holder(p)); }); // copied early: the sharp picture is still the one to use
+        if (need.any())
+        {
+            if ((x.psm == GS_PSM_CT32 || x.psm == GS_PSM_CT24) && x.tbp0 % 32u == 0u)
+                for (auto &held : m_targets)
+                    if (!held->depth && held->fbp == x.tbp0 / 32u && held->fbw == x.tbw && (held->psm == GS_PSM_CT32 || held->psm == GS_PSM_CT24))
+                    {
+                        Target &t = *held;
+                        ensure(t, {0, 0, int(w) - 1, int(h) - 1});
+                        if (m_copyW != t.w || m_copyH != t.h)
+                        {
+                            if (m_copy)
+                                gl.DeleteTextures(1, &m_copy);
+                            m_copy = texture(kGlRgba16f, (m_copyW = t.w) * S, (m_copyH = t.h) * S, true);
+                        }
+                        const int cw = std::min<int>(w, t.w) * S, ch = std::min<int>(h, t.h) * S;
+                        bindFbo(m_copy, 0);
+                        const unsigned into = m_fbos[uint64_t(m_copy) << 32];
+                        bindFbo(t.tex, 0);
+                        gl.BindFramebuffer(0x8CA9, into); // draw side
+                        gl.Disable(kGlScissorTest);
+                        gl.BlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, 0x4000, 0x2600);
+                        gl.Enable(kGlScissorTest);
+                        scaled = true;
+                        n.odd |= 1u;
+                        return m_copy;
+                    }
+            n.odd |= 2u;
+            m_why = "a texture";
+            fetchPages(need);
+        }
+
+        uint64_t newest = 0;
+        eachPage(x.tbp0, x.tbw, x.psm, 0, 0, w - 1, h - 1, [&](uint32_t p) { newest = std::max(newest, m_texVer[p]); });
+        const uint64_t shape = mix(mix(m_key[6] & 0xFFFFFFFFull, uint64_t(w) << 32 | h), 7u);
+        Content &content = m_contents[shape];
+        if (content.version != newest)
+            content = {newest, contentHash(x.tbp0, x.tbw, x.psm, w, h)};
+        const bool four = isFourBitIndexedPsm(x.psm), eight = isEightBitIndexedPsm(x.psm);
+        const uint64_t id = mix(mix(mix(content.hash, (uint64_t(w) << 32 | h) + x.psm * 65536ull), four ? hashBytes(reinterpret_cast<const uint8_t *>(m_clut.data()), 64) : eight ? hashBytes(reinterpret_cast<const uint8_t *>(m_clut.data()), 1024) : m_key[8]), x.tbw);
+        Texture &out = m_textures[id];
+        out.used = m_frame;
+        if (out.tex)
+            return out.tex;
+        const double start = nowMs();
+        m_pixels.resize(size_t(w) * h);
+        const auto read = m_read[x.psm & 63u];
+        for (uint32_t v = 0; v < h; ++v)
+            for (uint32_t u = 0; u < w; ++u)
+            {
+                const uint32_t raw = read(m_vram, x.tbp0, x.tbw, u, v);
+                m_pixels[size_t(v) * w + u] = four || eight ? m_clut[raw & 255u]
+                                              : x.psm == GS_PSM_CT32 || x.psm == GS_PSM_CT24 ? applyTexa(s.texa, x.psm, raw)
+                                              : x.psm == GS_PSM_CT16 || x.psm == GS_PSM_CT16S ? applyTexa(s.texa, x.psm, Rgba5551ToRgba8888(static_cast<u16>(raw)))
+                                                                                             : raw;
+            }
+        out.tex = texture(kGlRgba8, int(w), int(h), false);
+        gl.TexSubImage2D(kGlTexture2D, 0, 0, 0, int(w), int(h), kGlRgba, kGlByte, m_pixels.data());
+        out.bytes = uint64_t(w) * h * 4u;
+        m_textureBytes += out.bytes;
+        ++n.textures;
+        n.textureMs += nowMs() - start;
+        return out.tex;
+    }
+
+    // A 16-colour picture whose palette is one colour at any strength, from clear to solid, is a set of letters.
+    void findLetters(float (&out)[4]) const
+    {
+        static const bool on = !std::getenv("PS2X_HD_TEXT") || std::atoi(std::getenv("PS2X_HD_TEXT")) != 0;
+        const auto part = [&](int i, int k) { return float(m_clut[i] >> (8 * k) & 255u); };
+        int best = 0, levels = 0;
+        bool clear = false;
+        for (int i = 0; i < 16; ++i)
+        {
+            clear |= part(i, 3) == 0.0f;
+            if ((part(i, 0) + part(i, 1) + part(i, 2)) * part(i, 3) > (part(best, 0) + part(best, 1) + part(best, 2)) * part(best, 3))
+                best = i;
+        }
+        const float top = part(best, 3), r = part(best, 0), g = part(best, 1), b = part(best, 2), size = r * r + g * g + b * b;
+        if (!on || !clear || top < 64.0f || size < 64.0f * 64.0f)
+            return;
+        for (int i = 0; i < 16; ++i)
+        {
+            const float a = part(i, 3), k = (part(i, 0) * r + part(i, 1) * g + part(i, 2) * b) / size;
+            if (a > 0.0f && (std::fabs(part(i, 0) - k * r) > 8.0f || std::fabs(part(i, 1) - k * g) > 8.0f || std::fabs(part(i, 2) - k * b) > 8.0f || k > 1.05f || a > top + 2.0f))
+                return;
+            levels += k > 0.5f && a > 0.0f && a < top;
+        }
+        if (levels >= 4)
+            out[0] = top, out[1] = r, out[2] = g, out[3] = b;
+    }
+
+    void drawBatch()
+    {
+        const GSDrawState &s = m_state;
+        const auto &c = s.context;
+        const Box area{std::max<int>(m_box.x0, c.scissor.x0), std::max<int>(m_box.y0, c.scissor.y0), std::min<int>(m_box.x1, c.scissor.x1), std::min<int>(m_box.y1, c.scissor.y1)};
+        const uint32_t ztst = (c.test >> 17) & 3u;
+        if (area.x0 > area.x1 || area.y0 > area.y1 || ztst == 0u)
+            return;
+        bool scaled = false;
+        const unsigned tex = s.prim.tme ? batchTexture(scaled) : 0u;
+        const uint32_t fbw = std::max(c.frame.fbw, 1u);
+        float letters[4] = {};
+        if (tex && !scaled && s.prim.type == GS_PRIM_SPRITE && s.prim.abe && c.tex0.tcc && isFourBitIndexedPsm(c.tex0.psm))
+            findLetters(letters);
+
+        // Alpha test, as passes over the same vertices: who is kept, and what they write.
+        struct Pass
+        {
+            int test;
+            bool invert, rgb, alpha, depth;
+        } passes[2];
+        int count = 1;
+        passes[0] = {1, false, true, true, true};
+        if (c.test & 1u)
+        {
+            const int atst = int((c.test >> 1) & 7u), fail = int((c.test >> 12) & 3u);
+            const Pass failed{atst == 0 ? 1 : atst, atst != 0, fail == 1 || fail == 3, fail == 1, fail == 2};
+            passes[0].test = atst;
+            if (atst == 0)
+                passes[0] = failed;
+            else if (atst != 1 && fail != 0)
+                passes[count++] = failed;
+            if (atst == 0 && fail == 0)
+                return;
+        }
+        if ((c.test >> 14) & 1u)
+            n.odd |= 4u; // destination alpha test: not done
+        const bool writesDepth = !c.zbuf.zmask;
+        const bool usesDepth = ztst != 1u || writesDepth;
+
+        Target &color = target(false, c.frame.fbp, fbw, c.frame.psm, area.y1 + 1);
+        Target *depth = usesDepth ? &target(true, c.zbuf.zbp, fbw, c.zbuf.psm, color.h) : nullptr;
+        ensure(color, area);
+        if (depth)
+            ensure(*depth, area);
+
+        // Blending: (A - B) * C + D, as a factor for the source and one for the destination.
+        float ks = 9.0f, kd = 5.0f, source = -99.0f; // 1 and 0, unused
+        unsigned sf = kGlOne, df = kGlZero;
+        bool additive = false, over = false;
+        const uint32_t A = c.alpha & 3u, B = (c.alpha >> 2) & 3u, C = (c.alpha >> 4) & 3u, D = (c.alpha >> 6) & 3u;
+        if (s.prim.abe)
+        {
+            const int s1 = int(A == 0u) - int(B == 0u), s0 = D == 0u, d1 = int(A == 1u) - int(B == 1u), d0 = D == 1u;
+            source = 0.0f;
+            additive = d0 == 1 && d1 >= 0 && s1 >= 0;
+            over = !(s1 == 1 && d1 == -1 && s0 == 0 && d0 == 1) && !(d0 == 0 && d1 == 0);
+            if (C == 1u)
+            {
+                // The factor is the destination's own alpha.
+                ks = float((s1 == 0 ? s0 : s1 < 0 && s0 == 0 ? -1 : 1) + 1) * 4.0f + 1.0f;
+                sf = s1 == 0 ? kGlOne : s0 == 0 ? kGlDstAlpha : s1 < 0 ? kGlOneMinusDstAlpha : kGlOne;
+                df = d1 == 0 ? (d0 ? kGlOne : kGlZero) : d0 == 0 ? kGlDstAlpha : d1 < 0 ? kGlOneMinusDstAlpha : kGlOne;
+                if ((s1 > 0 && s0) || (d1 != 0 && d1 > 0 && d0) || (d1 < 0 && !d0))
+                    n.odd |= 8u;
+            }
+            else
+            {
+                ks = float((s0 + 1) * 4 + s1 + 1);
+                kd = float((d0 + 1) * 4 + d1 + 1);
+                df = kGlSrc1Color;
+            }
+        }
+        if (s.prim.abe && color.over && !additive && !(A == 2u && B == 2u))
+        {
+            // The PS2 stops at white after each primitive; do the same before mixing with what is there.
+            bindFbo(color.tex, 0);
+            gl.Viewport(0, 0, color.w * S, color.h * S);
+            gl.Scissor(area.x0 * S, area.y0 * S, (area.x1 - area.x0 + 1) * S, (area.y1 - area.y0 + 1) * S);
+            gl.ColorMask(1, 1, 1, 0);
+            gl.Disable(kGlDepthTest);
+            gl.Enable(kGlBlend);
+            gl.BlendFuncSeparate(kGlOne, kGlOne, kGlOne, kGlOne);
+            gl.BlendEquationSeparate(kGlMin, kGlMin);
+            quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 1.0f);
+            gl.BlendEquationSeparate(kGlMax, kGlMax);
+            quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 0.0f);
+            ++n.clamps;
+        }
+
+        bindFbo(color.tex, depth ? depth->tex : 0u);
+        gl.Viewport(0, 0, color.w * S, color.h * S);
+        gl.Scissor(area.x0 * S, area.y0 * S, (area.x1 - area.x0 + 1) * S, (area.y1 - area.y0 + 1) * S);
+        if (s.prim.abe)
+        {
+            gl.Enable(kGlBlend);
+            gl.BlendEquationSeparate(kGlAdd, kGlAdd);
+            gl.BlendFuncSeparate(sf, df, kGlOne, kGlZero);
+        }
+        else
+            gl.Disable(kGlBlend);
+        if (depth)
+        {
+            gl.Enable(kGlDepthTest);
+            gl.DepthFunc(ztst == 1u ? kGlAlways : ztst == 2u ? kGlGequal : kGlGreater);
+        }
+        else
+            gl.Disable(kGlDepthTest);
+
+        const GLsize bytes = GLsize(m_verts.size() * sizeof(Vertex));
+        gl.BindVertexArray(m_vao);
+        gl.BindBuffer(kGlArrayBuffer, m_vbo);
+        if (m_offset + bytes > kBufferBytes)
+        {
+            gl.BufferData(kGlArrayBuffer, kBufferBytes, nullptr, kGlStreamDraw);
+            m_offset = 0;
+        }
+        gl.BufferSubData(kGlArrayBuffer, m_offset, bytes, m_verts.data());
+        gl.UseProgram(m_program);
+        if (tex)
+            gl.BindTexture(kGlTexture2D, tex);
+        const uint32_t mask = c.frame.fbmsk;
+        const bool alphaWrites = (mask >> 24) != 0xFFu && !is24(c.frame.psm);
+        const bool target24 = scaled && c.tex0.psm == GS_PSM_CT24;
+        for (int i = 0; i < count; ++i)
+        {
+            const Pass &p = passes[i];
+            const float u[36] = {
+                2.0f / color.w, 2.0f / color.h, 0, 0,
+                float(s.textureWidth), float(s.textureHeight), s.prim.fst ? 1.0f : 0.0f, s.linearFilter ? 1.0f : 0.0f,
+                float(c.clamp & 3u), float((c.clamp >> 2) & 3u), float(c.tex0.tfx), c.tex0.tcc ? 1.0f : 0.0f,
+                float((c.clamp >> 4) & 0x3FFu), float((c.clamp >> 14) & 0x3FFu), float((c.clamp >> 24) & 0x3FFu), float((c.clamp >> 34) & 0x3FFu),
+                float(s.fogR), float(s.fogG), float(s.fogB), s.prim.fge ? 1.0f : 0.0f,
+                float(p.test), float((c.test >> 4) & 255u), p.invert ? 1.0f : 0.0f, ((c.fba & 1u) ? 1.0f : 0.0f) + (target24 ? 2.0f : 0.0f),
+                ks, kd, source, s.prim.abe && C == 2u ? float((c.alpha >> 32) & 255u) : -1.0f,
+                s.prim.tme ? 1.0f : 0.0f, scaled ? float(S) : 0.0f, float(s.texa.ta0), s.prim.abe && s.pabe ? 1.0f : 0.0f,
+                letters[0], letters[1], letters[2], letters[3]};
+            gl.Uniform4fv(m_uniform, 9, u);
+            gl.ColorMask(p.rgb && (mask & 0xFFu) != 0xFFu, p.rgb && (mask >> 8 & 0xFFu) != 0xFFu, p.rgb && (mask >> 16 & 0xFFu) != 0xFFu, p.alpha && alphaWrites);
+            gl.DepthMask(p.depth && writesDepth);
+            gl.DrawArrays(kGlTriangles, int(m_offset / GLsize(sizeof(Vertex))), int(m_verts.size()));
+        }
+        m_offset += bytes;
+        ++n.draws;
+        n.vertices += unsigned(m_verts.size());
+        color.over |= over;
+        eachTargetPage(color, area, [&](uint32_t p, int, int, int, int) { color.ver[p] = m_ver[p] = m_texVer[p] = ++m_clock; });
+        if (depth && writesDepth && (passes[0].depth || count > 1))
+            eachTargetPage(*depth, area, [&](uint32_t p, int, int, int, int) { depth->ver[p] = m_ver[p] = m_texVer[p] = ++m_clock; });
+    }
+};

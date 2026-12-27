@@ -1,0 +1,19 @@
+# Never commit anything that comes from the game.
+/build/
+/play/
+/ps2xRuntime/src/runner/
+/ps2xRuntime/include/siren_extra_functions.inl
+/ps2xRuntime/include/siren_sound_functions.inl
+/ps2xRuntime/include/siren_table_functions.inl
+/ps2xRuntime/include/ps2_recompiled_functions.h
+/ps2xRuntime/include/ps2_recompiled_stubs.h
+/ps2xRuntime/src/lib/vu/siren_vu1_code.inl
+/ps2xRuntime/src/lib/vu/siren_vu1_words.inl
+*.iso
+*.bin
+SCES_*
+SIREN.*
+IOP/
+mc0/
+mc1/
+__pycache__/
