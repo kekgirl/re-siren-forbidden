@@ -13,7 +13,4 @@
 *.bin
 SCES_*
 SIREN.*
-IOP/
-mc0/
-mc1/
 __pycache__/
