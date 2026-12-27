@@ -10,7 +10,5 @@
 /ps2xRuntime/src/lib/vu/siren_vu1_code.inl
 /ps2xRuntime/src/lib/vu/siren_vu1_words.inl
 *.iso
-*.bin
 SCES_*
-SIREN.*
 __pycache__/
