@@ -1,0 +1,25 @@
+# Compiles everything that is not made from the game, on macOS.
+name: macos
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: macOS packages
+        run: brew install ffmpeg pkg-config
+      - run: python3 tools/ci_stubs.py
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Compile
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build --config Release --parallel 4 -- $([ "$RUNNER_OS" = Windows ] || echo -k) 2>&1 | tee build.log || {
+            # the errors, shown on the summary page of the run
+            errors=$(grep -E "error( [A-Z]+[0-9]+)?:|undefined reference|Undefined symbols|referenced from|multiple definition" build.log | sort -u | head -60 | cut -c1-330)
+            errors=${errors//'%'/'%25'}; errors=${errors//$'\r'/}; echo "::error::${errors//$'\n'/'%0A'}"; exit 1
+          }

@@ -1,4 +1,4 @@
-# Compiles everything that is not made from the game, on the three systems, and starts the launcher on Linux.
+# Compiles everything that is not made from the game, and starts the launcher on Linux.
 name: build
 on: [push, pull_request, workflow_dispatch]
 jobs:
@@ -6,7 +6,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04, macos-15, macos-15-intel]
+        os: [windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -15,9 +15,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build pkg-config libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libasound2-dev libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libgl1-mesa-dev libwayland-dev libxkbcommon-dev xvfb x11-apps imagemagick
-      - name: macOS packages
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg pkg-config
       - run: python3 tools/ci_stubs.py
         if: runner.os != 'Windows'
       - run: python tools/ci_stubs.py
@@ -38,7 +35,8 @@ jobs:
           mkdir play && cp build/ps2xRuntime/re-siren-forbidden play/ && touch play/SCES_519.20
           cd play && Xvfb :9 -screen 0 1280x800x24 & sleep 2
           cd play && (DISPLAY=:9 timeout 20 ./re-siren-forbidden SCES_519.20 > log.txt 2>&1 & sleep 12; DISPLAY=:9 import -window root launcher.png; wait) || true
-          cat log.txt | tail -20
+          text="picture: $(identify -format '%wx%h, mean brightness %[fx:mean], %k colours' launcher.png) %0A$(grep -iE 'error|fail|warn|Renderer|Version:' log.txt | head -12 | tr '\n' '~' | sed 's/~/%0A/g')"
+          echo "::notice::$text"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with: {name: launcher, path: play/launcher.png}
