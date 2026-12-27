@@ -23,6 +23,8 @@ python3 setup.py "path/to/Forbidden Siren (Europe).iso"
 
 ## macOS
 
+**Not supported yet.** These steps have never been tried on a Mac. If you try them, please report what happens.
+
 ```sh
 xcode-select --install
 brew install cmake ffmpeg pkg-config

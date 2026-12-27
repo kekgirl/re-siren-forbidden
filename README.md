@@ -48,13 +48,13 @@ Only the launcher is shown here, because pictures of the game belong to its owne
 
 The program is not signed, so Windows may ask before it starts. [More about this package](docs/PACKAGE.md).
 
-### From the source: Windows, Linux and macOS
+### From the source: Windows and Linux
 
 1. **Your own game.** An `.iso` image of the European disc, SCES-51920. The program on it, `SCES_519.20`, is
    1,774,256 bytes (MD5 `a372e93d227a2fdc38650e843d4d8763`), and `setup.py` checks it before translating anything.
 2. **The tools for your system**: Python, Git, CMake and a C++ compiler. The exact steps are here for
-   [Windows](docs/BUILDING.md#windows), [Linux](docs/BUILDING.md#linux) and [macOS](docs/BUILDING.md#macos).
-3. **Build it once**, from this folder. On Linux and macOS the command is `python3`:
+   [Windows](docs/BUILDING.md#windows) and [Linux](docs/BUILDING.md#linux).
+3. **Build it once**, from this folder. On Linux the command is `python3`:
 
    ```sh
    python setup.py "path/to/Forbidden Siren (Europe).iso"
@@ -121,7 +121,7 @@ would each need their own.
 |---|---|---|
 | Windows 10 and 11, 64-bit | Yes | First three missions |
 | Linux, x86-64 | Yes, and the launcher starts (Ubuntu 24.04) | **Not yet** |
-| macOS, Intel and Apple Silicon | Not checked yet | **Not yet** |
+| macOS | **Not supported yet**: never built on a Mac | No |
 
 The build badge covers everything except the game's own code, which cannot be on GitHub. The graphics card needs
 OpenGL 4.1. If the high-resolution renderer cannot start, the game is drawn by the processor instead, at the original
