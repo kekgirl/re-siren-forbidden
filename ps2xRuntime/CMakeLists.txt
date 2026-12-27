@@ -521,7 +521,7 @@ if(MSVC)
 endif()
 
 # Crash reports say which version they come from.
-execute_process(COMMAND git describe --always --dirty WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+execute_process(COMMAND git describe --tags --always --dirty WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     OUTPUT_VARIABLE SIREN_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(SIREN_COMMIT)
     set_source_files_properties(src/lib/siren_report.cpp PROPERTIES COMPILE_DEFINITIONS "SIREN_COMMIT=\"${SIREN_COMMIT}\"")

@@ -9,7 +9,7 @@
 
 # Reporting a problem
 
-1. **Get the report file.** It is in the `play` folder, next to the game.
+1. **Get the report file.** It is in the `play` folder (`data` with the Windows download).
    - **The game stopped by itself**: a file named `crash-<date>-<time>.txt` was written. Take the newest one.
    - **Something is wrong but the game still runs** (picture, sound, controls, or it is stuck): press **F12** when you
      see it. This writes `report-<date>-<time>.txt`, and a picture named `screenshot000.png`.

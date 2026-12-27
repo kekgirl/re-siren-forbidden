@@ -75,7 +75,7 @@ def main():
     shutil.copytree(os.path.join(ROOT, 'config'), os.path.join(builder, 'config'))
     copy(os.path.join(ROOT, 'tools', 'recomplauncher.json'), os.path.join(top, 'recomplauncher.json'))
     with open(os.path.join(builder, 'version.txt'), 'w') as f:
-        f.write(run('git', '-C', ROOT, 'describe', '--always', '--dirty').strip() + '\n')
+        f.write(run('git', '-C', ROOT, 'describe', '--tags', '--always', '--dirty').strip() + '\n')
 
     # Python's own files, without what the scripts never use.
     base, tag = sys.base_prefix, 'python%d%d' % sys.version_info[:2]

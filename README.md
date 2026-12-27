@@ -38,6 +38,18 @@ Only the launcher is shown here, because pictures of the game belong to its owne
 
 ## Getting it running
 
+### Windows, without installing anything
+
+1. Download `re-siren-forbidden-windows-x64.zip` from the
+   [latest release](https://github.com/kekgirl/re-siren-forbidden/releases/latest) and unzip all of it into a folder.
+2. Start `re-siren-forbidden.exe` and drop your own `.iso` of the European disc (SCES-51920) onto the window.
+3. Press Enter. The game is built from your disc, once. This took 6 minutes on the PC it was tested on, and needs 3 GB
+   free. Then press Enter again to play.
+
+The program is not signed, so Windows may ask before it starts. [More about this package](docs/PACKAGE.md).
+
+### From the source: Windows, Linux and macOS
+
 1. **Your own game.** An `.iso` image of the European disc, SCES-51920. The program on it, `SCES_519.20`, is
    1,774,256 bytes (MD5 `a372e93d227a2fdc38650e843d4d8763`), and `setup.py` checks it before translating anything.
 2. **The tools for your system**: Python, Git, CMake and a C++ compiler. The exact steps are here for
@@ -65,7 +77,8 @@ Everything from the game comes from your own image, on your own computer:
 - **The large files**, with the levels, films, voices and music, are not copied. The game reads them from the `.iso`
   while you play, so keep it.
 
-There is no ready-made download, because a finished build would contain the game's code. Only the European version
+The Windows download holds the translator, a compiler and the engine, but nothing from the game: a finished build would
+contain the game's code, so your PC makes it from your disc. Only the European version
 works: the corrections are tied to the addresses of that exact program, so the Japanese and American versions
 would each need their own.
 
@@ -137,7 +150,7 @@ Controllers can be plugged in at any time. On Windows, a PS3 controller needs th
 
 ## Settings and saves
 
-Everything is in the `play` folder:
+Everything is in the `play` folder, or in `data` with the Windows download:
 
 | File | What it holds |
 |---|---|
@@ -153,6 +166,7 @@ Everything is in the `play` folder:
 | What you see | What to do |
 |---|---|
 | "This is not the European Forbidden Siren" | The image is another version, or not a plain `.iso` |
+| The Windows download stops while building | Send `data\build-log.txt`: [how to](BUGS.md#reporting-a-problem) |
 | "CMake was not found" | Finish the [installation steps](docs/BUILDING.md) for your system |
 | "Filename too long" on Windows | Move this folder to a short path, such as `C:\re-siren` |
 | The compiler runs out of memory | Add `--jobs 2` to the command |
@@ -172,6 +186,7 @@ your .iso ──► setup.py ──► ps2xRecomp ──► tools/generate.py �
 | `setup.py` | Runs every step, from the image to the finished game |
 | `ps2xRecomp` | Translates the console's machine code to C++ |
 | `config` | The list of the game's functions, and the recompiler's settings |
+| `tools/package.py` | Makes the Windows download |
 | `tools/generate.py` | Runs the translation and applies the corrections this game needs |
 | `tools/vu2cpp.py` | Translates the vector unit's graphics program |
 | `tools/ci_stubs.py` | Empty stand-ins, so that GitHub can compile the rest without the game |

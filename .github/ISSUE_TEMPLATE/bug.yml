@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you! The report file helps the most. It is in the `play` folder, next to the game:
+        Thank you! The report file helps the most. It is in the `play` folder (`data` with the Windows download):
         - after a crash: the newest `crash-....txt`
         - for anything else: press **F12** when you see the problem, then take the newest `report-....txt`
 
