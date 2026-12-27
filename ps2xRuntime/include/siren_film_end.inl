@@ -1,10 +1,12 @@
 #include "runtime/ee_scheduler.h"
+#include "siren_report.h"
 // The game reads "film finished" straight from the library's own memory, which the engine's film player
 // never fills in: after the last picture it waited for ever on a black screen.
 namespace ps2_stubs { void notifyMpegCdStreamEof(PS2Runtime *runtime); }
 
 static void sirenMpegIsEnd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // 0x10e0e8
 {
+    siren::crashTest();
     ps2_stubs::sceMpegIsEnd(rdram, ctx, runtime);
     ctx->pc = getRegU32(ctx, 31);
 }

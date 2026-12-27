@@ -114,7 +114,7 @@ def main():
     settings = os.path.join(args.play, 'siren.cfg')
     if not os.path.exists(settings):
         with open(settings, 'w', encoding='utf-8', newline='\n') as f:
-            f.write('1920x1080 fullscreen=1 crt=1 wide=1\n%s\n' % iso)
+            f.write('1920x1080 fullscreen=1 crt=1 wide=1 vsync=1\n%s\n' % iso)
     print('Done. Start', os.path.join(args.play, os.path.basename(program)))
 
 

@@ -1,6 +1,7 @@
 #include "ps2_runtime.h"
 #include "games_database.h"
 #include "siren_launcher.h"
+#include "siren_report.h"
 #include "ps2_runtime_macros.h"
 #include <ps2_recompiled_functions.h>
 #include <ps2_recompiled_stubs.h>
@@ -190,6 +191,8 @@ int main(int argc, char *argv[])
     {
         std::filesystem::path pathObj = getExecutablePath(argc, argv);
 
+        siren::reportStart(std::filesystem::absolute(pathObj).parent_path());
+
         std::string filePathStr = pathObj.string();
         std::string elfName = pathObj.filename().string();
         std::string normalizedId = normalizeGameId(elfName);
@@ -221,6 +224,7 @@ int main(int argc, char *argv[])
         if (!runtime.initialize(windowTitle.c_str()))
         {
             std::cerr << "Failed to initialize PS2 runtime" << std::endl;
+            siren::writeReport("crash", "the program could not start (window, sound or memory)");
             return 1;
         }
 
@@ -243,6 +247,7 @@ int main(int argc, char *argv[])
         if (!runtime.loadELF(filePathStr))
         {
             std::cerr << "Failed to load ELF file: " << filePathStr << std::endl;
+            siren::writeReport("crash", "SCES_519.20 could not be read");
             return 1;
         }
 
@@ -259,10 +264,12 @@ int main(int argc, char *argv[])
     catch (const std::exception &e)
     {
         std::cerr << "[main] fatal exception: " << e.what() << std::endl;
+        siren::writeReport("crash", e.what());
     }
     catch (...)
     {
         std::cerr << "[main] fatal exception: unknown" << std::endl;
+        siren::writeReport("crash", "unknown error in the main thread");
     }
 
     std::cout.flush();

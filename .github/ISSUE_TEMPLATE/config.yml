@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Known problems
+    url: https://github.com/kekgirl/re-siren-forbidden/blob/main/BUGS.md
+    about: See whether yours is already known

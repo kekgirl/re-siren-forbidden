@@ -1,0 +1,44 @@
+name: The game crashed or behaves wrongly
+description: Crash, wrong picture, missing sound, frozen game
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! The report file helps the most. It is in the `play` folder, next to the game:
+        - after a crash: the newest `crash-....txt`
+        - for anything else: press **F12** when you see the problem, then take the newest `report-....txt`
+
+        Please do not attach files from the game (disc image, `SCES_519.20`, `re-siren-forbidden`).
+  - type: textarea
+    id: report
+    attributes:
+      label: Report file
+      description: Drag the file here. It contains no user name, but you can read it first, it is plain text.
+      placeholder: "Drag crash-....txt or report-....txt here"
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected instead.
+    validations: {required: true}
+  - type: input
+    id: where
+    attributes:
+      label: Where in the game?
+      placeholder: "Kyoya Suda, Day 1 - 02:00, Arato, just after the film"
+    validations: {required: true}
+  - type: dropdown
+    id: again
+    attributes:
+      label: Does it happen again?
+      options: ["Every time", "Sometimes", "Only once", "I have not tried again"]
+    validations: {required: true}
+  - type: input
+    id: computer
+    attributes:
+      label: Your computer
+      placeholder: "Windows 11, RTX 3050, PS5 controller"
+    validations: {required: true}

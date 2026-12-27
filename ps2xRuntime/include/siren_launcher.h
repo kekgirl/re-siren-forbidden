@@ -17,24 +17,26 @@ namespace siren
 {
     struct Settings
     {
-        int width = 1920, height = 1080, fullscreen = 1, crt = 1, wide = 1;
+        int width = 1920, height = 1080, fullscreen = 1, crt = 1, wide = 1, vsync = 1;
+        int hd = 1, smooth = 0, text = 1, bright = 100, speed = 0;
         std::string disc; // UTF-8 path of the disc image
     };
 
     inline Settings g_settings; // the running game reads crt from here
 
-    // Line 1: "WxH fullscreen=N crt=N wide=N", line 2: disc path. Anything malformed keeps the defaults.
+    // Line 1: "WxH fullscreen=N crt=N wide=N vsync=N hd=N smooth=N text=N bright=N speed=N", line 2: disc path. Anything malformed keeps the defaults.
     inline Settings parseSettings(const std::string &text)
     {
         Settings s, r;
         const size_t eol = text.find('\n');
-        if (std::sscanf(text.c_str(), "%dx%d fullscreen=%d crt=%d wide=%d", &r.width, &r.height, &r.fullscreen, &r.crt, &r.wide) >= 3 &&
+        if (std::sscanf(text.c_str(), "%dx%d fullscreen=%d crt=%d wide=%d vsync=%d hd=%d smooth=%d text=%d bright=%d speed=%d", &r.width, &r.height, &r.fullscreen,
+                        &r.crt, &r.wide, &r.vsync, &r.hd, &r.smooth, &r.text, &r.bright, &r.speed) >= 3 &&
             r.width >= 640 && r.width <= 7680 && r.height >= 480 && r.height <= 4320)
         {
             s = r;
-            s.fullscreen = r.fullscreen != 0;
-            s.crt = r.crt != 0;
-            s.wide = r.wide != 0;
+            for (int Settings::*flag : {&Settings::fullscreen, &Settings::crt, &Settings::wide, &Settings::vsync, &Settings::hd, &Settings::smooth, &Settings::text, &Settings::speed})
+                s.*flag = r.*flag != 0;
+            s.bright = std::clamp(r.bright, 50, 200);
         }
         if (eol != std::string::npos)
             s.disc = text.substr(eol + 1, text.find_first_of("\r\n", eol + 1) - eol - 1);
@@ -44,7 +46,9 @@ namespace siren
     inline std::string formatSettings(const Settings &s)
     {
         return std::to_string(s.width) + "x" + std::to_string(s.height) + " fullscreen=" + std::to_string(s.fullscreen) +
-               " crt=" + std::to_string(s.crt) + " wide=" + std::to_string(s.wide) + "\n" + s.disc + "\n";
+               " crt=" + std::to_string(s.crt) + " wide=" + std::to_string(s.wide) + " vsync=" + std::to_string(s.vsync) + " hd=" + std::to_string(s.hd) +
+               " smooth=" + std::to_string(s.smooth) + " text=" + std::to_string(s.text) + " bright=" + std::to_string(s.bright) +
+               " speed=" + std::to_string(s.speed) + "\n" + s.disc + "\n";
     }
 
     inline void applyWindow(const Settings &s)
@@ -197,9 +201,69 @@ namespace siren
         RenderTexture2D sky{};
 
         const Color white{240, 240, 238, 255}, grey{176, 176, 176, 255}, gold{214, 160, 24, 255}, red{170, 12, 26, 255};
-        enum Station { Play, Resolution, Shape, Fullscreen, Crt, Disc, Controls, Quit, Count };
-        const char *names[] = {"Play", "Resolution", "Picture", "Fullscreen", "CRT look", "Disc", "Controls", "Quit"};
-        auto stationX = [](float s) { return 130 + s * 120; };
+        enum Station { Play, Graphics, Disc, Controls, Quit, Count };
+        const char *names[] = {"Play", "Graphics", "Disc", "Controls", "Quit"};
+        auto stationX = [](float s) { return 130 + s * 210; };
+
+        // The graphics page: two columns of six rows.
+        enum Row { Display, Resolution, Shape, VSync, Bright, Crt, Drawing, Smooth, Text, Speed, Defaults, Back, Rows };
+        const char *rowNames[] = {"Display", "Resolution", "Picture", "VSync", "Brightness", "CRT look",
+                                  "Drawing", "Smooth edges", "Sharp text", "Show speed", "Default settings", "Back"};
+        auto rowX = [](int i) { return i < 6 ? 110.0f : 590.0f; };
+        auto rowY = [](int i) { return 44 + (i % 6) * 41.0f; };
+        auto rowValue = [&](int i) -> std::string {
+            switch (i)
+            {
+            case Display: return set.fullscreen ? "Fullscreen" : "Window";
+            case Resolution: return std::to_string(set.width) + " x " + std::to_string(set.height);
+            case Shape: return set.wide ? "Wide 16:9" : "Original 4:3";
+            case VSync: return set.vsync ? "On" : "Off";
+            case Bright: return std::to_string(set.bright) + " %";
+            case Crt: return set.crt ? "On" : "Off";
+            case Drawing: return set.hd ? "High resolution" : "As on the PS2";
+            case Smooth: return !set.hd ? "-" : set.smooth ? "On" : "Off";
+            case Text: return !set.hd ? "-" : set.text ? "On" : "Off";
+            case Speed: return set.speed ? "On" : "Off";
+            default: return "";
+            }
+        };
+        auto rowHint = [&](int i) -> const char * {
+            switch (i)
+            {
+            case Display: return "Fullscreen has no border. F11 switches it while playing";
+            case Resolution: return "The size of the picture, in fullscreen as in a window";
+            case Shape: return set.wide ? "Fills the screen and shows more of the scene. Films stay 4:3" : "As on the PS2, with black sides on a wide screen";
+            case VSync: return set.vsync ? "Waits for the screen: no torn picture" : "Answers a little faster, but the picture can tear";
+            case Bright: return "The game is meant to be dark. 100 % is the original";
+            case Crt: return "Scanlines and dark edges, here and in the game. F2 switches it while playing";
+            case Drawing: return set.hd ? "The scene is drawn at the chosen resolution, by the graphics card" : "The console's own small picture, enlarged. Drawn by the processor";
+            case Smooth: return "Draws twice as finely, then shrinks. Asks more of the graphics card";
+            case Text: return "Redraws the game's writing at the chosen resolution";
+            case Speed: return "The game's and the screen's pictures per second, in a corner. The game's normal is 50";
+            case Defaults: return "Puts this page back as it was. Your disc and controls are kept";
+            default: return "Enter, or Backspace";
+            }
+        };
+        auto turnRow = [&](int i, int by) {
+            switch (i)
+            {
+            case Display: set.fullscreen = !set.fullscreen; break;
+            case Resolution:
+                mode = (mode + by + int(modes.size())) % int(modes.size());
+                std::tie(set.width, set.height) = modes[mode];
+                break;
+            case Shape: set.wide = !set.wide; break;
+            case VSync: set.vsync = !set.vsync; break;
+            case Bright: set.bright = std::clamp(set.bright / 10 * 10 + 10 * by, 50, 200); break;
+            case Crt: set.crt = !set.crt; break;
+            case Drawing: set.hd = !set.hd; break;
+            case Smooth: set.smooth = !set.smooth; break;
+            case Text: set.text = !set.text; break;
+            case Speed: set.speed = !set.speed; break;
+            }
+        };
+        int row = Display;
+        bool pageOn = false, stickMid = true;
         int at = Play, frame = 0;
         float needle = Play;
         bool start = false, done = false;
@@ -212,7 +276,7 @@ namespace siren
             {
                 FilePathList files = LoadDroppedFiles();
                 if (files.count && IsFileExtension(files.paths[0], ".iso;.bin"))
-                    set.disc = files.paths[0], at = Disc;
+                    set.disc = files.paths[0], at = Disc, pageOn = false;
                 UnloadDroppedFiles(files);
             }
             const bool discOk = !set.disc.empty() && FileExists(set.disc.c_str());
@@ -263,34 +327,68 @@ namespace siren
                              int(IsKeyPressed(KEY_LEFT) || pad(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
             int change = int(IsKeyPressed(KEY_UP) || pad(GAMEPAD_BUTTON_LEFT_FACE_UP)) - int(IsKeyPressed(KEY_DOWN) || pad(GAMEPAD_BUTTON_LEFT_FACE_DOWN));
             bool act = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
-            at = std::clamp(at + turn + flick, 0, Count - 1);
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+            const float stickY = g_activePad >= 0 && !setupOn ? padAxis(g_activePad, GAMEPAD_AXIS_LEFT_Y) : 0;
+            if (stickMid && std::fabs(stickY) > 0.6f)
+                change = stickY < 0 ? 1 : -1;
+            stickMid = std::fabs(stickY) < 0.3f;
+            if (pageOn) // up and down choose a row, left and right change it
+            {
+                row = (row - change + Rows) % Rows;
+                if (turn + flick && row < Defaults)
+                    turnRow(row, turn + flick > 0 ? 1 : -1);
+                if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_ESCAPE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+                    pageOn = false;
+            }
+            else
+                at = std::clamp(at + turn + flick, 0, Count - 1);
+            bool openPage = at == Graphics && !pageOn && (act || change);
+            const bool right = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT); // the previous value
+            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || right)
             {
                 for (int i = 0; i < Count; ++i)
-                    if (over(stationX(float(i)) - 58, 508, 116, 84))
+                    if (over(stationX(float(i)) - 100, 508, 200, 84))
                     {
-                        act = at == i || i == Play || i == Quit; // on a setting the first click shows it, the next ones change it
+                        act = !right && (at == i || i == Play || i == Quit); // the first click shows a page, the next one uses it
+                        openPage = i == Graphics;
+                        pageOn = pageOn && i == Graphics;
                         at = i;
                     }
-                if (over(300, 385, 500, 75))
-                {
+                for (int i = 0; i < Rows && at == Graphics; ++i)
+                    if (over(rowX(i) - 12, rowY(i) - 8, 424, 38))
+                    {
+                        pageOn = true;
+                        row = i;
+                        if (right && i < Defaults)
+                            turnRow(i, -1);
+                        act = !right;
+                    }
+                if (at != Graphics && over(300, 385, 500, 75))
                     act = true;
-                    if (at == Resolution && GetMousePosition().x < X(550))
-                        change = -1;
-                }
             }
-            if (at == Resolution && (act || change))
+            if (pageOn && act)
             {
-                mode = (mode + (change ? change : 1) + int(modes.size())) % int(modes.size());
-                std::tie(set.width, set.height) = modes[mode];
+                if (row == Defaults)
+                {
+                    const std::string disc = set.disc;
+                    set = Settings{};
+                    set.disc = disc;
+                    mode = int(modes.size()) - 1;
+                    for (int i = 0; i < int(modes.size()); ++i)
+                        if (modes[i] == std::pair{set.width, set.height})
+                            mode = i;
+                    std::tie(set.width, set.height) = modes[mode];
+                }
+                else if (row == Back)
+                    pageOn = false;
+                else
+                    turnRow(row, 1);
             }
-            else if (at == Fullscreen && (act || change))
-                set.fullscreen = !set.fullscreen;
-            else if (at == Crt && (act || change))
-                set.crt = !set.crt;
-            else if (at == Shape && (act || change))
-                set.wide = !set.wide;
-            else if (at == Controls && act && !setupOn)
+            else if (openPage)
+                pageOn = true, row = Display;
+            SetExitKey(pageOn ? KEY_NULL : KEY_ESCAPE); // Escape leaves the page first
+            if (at == Graphics)
+                act = false;
+            if (at == Controls && act && !setupOn)
             {
                 setup = Setup{};
                 setupOn = true;
@@ -353,12 +451,23 @@ namespace siren
             DrawTexturePro(smoke, {t * 5, t * 2, 512, 200}, {0, 0, W, Y(horizon)}, {0, 0}, 0, {33, 33, 34, 255});
             DrawTexturePro(smoke, {200 - t * 4, t * 3, 380, 150}, {0, 0, W, Y(horizon)}, {0, 0}, 0, {27, 27, 28, 255});
             EndBlendMode();
-            if (at == Controls)
+            if (at == Graphics)
+            {
+                for (int i = 0; i < Rows; ++i)
+                {
+                    const bool on = pageOn && row == i, mouse = over(rowX(i) - 12, rowY(i) - 8, 424, 38);
+                    if (on)
+                        DrawRectangleGradientH(int(X(rowX(i) - 12)), int(Y(rowY(i) - 8)), int(424 * u), int(38 * u), {150, 100, 10, 90}, {150, 100, 10, 10});
+                    text(ui, rowNames[i], rowX(i), rowY(i), 22, on || mouse ? white : grey, 0);
+                    text(ui, rowValue(i), rowX(i) + 400, rowY(i), 22, gold, 1);
+                }
+            }
+            else if (at == Controls)
             {
                 const char *keys[][2] = {{"D-pad", "Arrow keys"}, {"Left stick", "W A S D"}, {"Cross", "X"}, {"Circle", "C"},
                                          {"Square", "Z"}, {"Triangle", "V"}, {"Start", "Enter"}, {"Select", "Right Shift"},
-                                         {"L1 / R1", "Q / E"}, {"L2 / R2", "1 / 3"}, {"L3 / R3", "Left / Right Ctrl"}, {"Fullscreen", "F11"}, {"CRT look", "F2"}};
-                for (int i = 0; i < 13; ++i)
+                                         {"L1 / R1", "Q / E"}, {"L2 / R2", "1 / 3"}, {"L3 / R3", "Left / Right Ctrl"}, {"Fullscreen", "F11"}, {"CRT look", "F2"}, {"Bug report", "F12"}};
+                for (int i = 0; i < 14; ++i)
                 {
                     const float x = i < 7 ? 190.0f : 590.0f, y = 50 + (i % 7) * 33.0f;
                     text(ui, keys[i][0], x, y, 21, grey, 0);
@@ -419,21 +528,9 @@ namespace siren
                 value = "Begin";
                 hint = discOk ? "Press Enter or click" : "No disc image yet. Drop your .iso onto this window";
                 break;
-            case Resolution:
-                value = std::to_string(set.width) + " x " + std::to_string(set.height);
-                hint = "The game is drawn at this size or finer, by the graphics card";
-                break;
-            case Fullscreen:
-                value = set.fullscreen ? "On" : "Off";
-                hint = "Applies when the game starts. F11 switches it while playing";
-                break;
-            case Shape:
-                value = set.wide ? "Wide 16:9" : "Original 4:3";
-                hint = set.wide ? "Fills the screen and shows more of the scene. Films stay 4:3" : "As on the PS2, with black sides on a wide screen";
-                break;
-            case Crt:
-                value = set.crt ? "On" : "Off";
-                hint = "Scanlines and dark edges, here and in the game. F2 switches it while playing";
+            case Graphics:
+                value = pageOn ? rowNames[row] : "Graphics";
+                hint = pageOn ? rowHint(row) : "Press Enter or click a line. Left and right change it";
                 break;
             case Disc:
                 value = discOk ? GetFileName(set.disc.c_str()) : "None";
@@ -476,23 +573,17 @@ namespace siren
                 size -= 2;
             text(ui, value, 550, 412 - size / 2, size, {gold.r, gold.g, gold.b, clear});
             text(plain, hint, 550, 444, 17, {200, 200, 200, clear});
-            if (at == Resolution)
-            {
-                DrawPoly({X(400), Y(413)}, 3, 9 * u, 180, white);
-                DrawPoly({X(700), Y(413)}, 3, 9 * u, 0, white);
-            }
-
             // Dial
             DrawRectangleGradientV(0, int(Y(492)), int(W), int(H - Y(492)) + 1, {0, 0, 0, 0}, {0, 0, 0, 230});
-            for (int i = -10; i <= 80; ++i)
+            for (int i = -10; i <= Count * 10; ++i)
             {
-                const bool station = i >= 0 && i <= 70 && i % 10 == 0;
+                const bool station = i >= 0 && i < Count * 10 && i % 10 == 0;
                 const float x = stationX(i / 10.0f), len = station ? 20.0f : i % 5 == 0 ? 13.0f : 8.0f;
                 const float near = std::max(0.0f, 1 - std::fabs(needle - i / 10.0f));
                 DrawRectangleRec({X(x), Y(566 - len), std::max(1.0f, u), len * u}, Fade(grey, 0.25f + 0.6f * near));
             }
             for (int i = 0; i < Count; ++i)
-                text(ui, names[i], stationX(float(i)), 516, 20, at == i ? gold : over(stationX(float(i)) - 58, 508, 116, 84) ? white : grey);
+                text(ui, names[i], stationX(float(i)), 516, 20, at == i ? gold : over(stationX(float(i)) - 100, 508, 200, 84) ? white : grey);
             for (int i = 0; i <= Count; ++i) // the slashes between menu items
                 DrawLineEx({X(stationX(i - 0.5f) + 5), Y(515)}, {X(stationX(i - 0.5f) - 3), Y(541)}, 2 * u, grey);
             const float nx = X(stationX(needle));
@@ -510,6 +601,7 @@ namespace siren
             EndDrawing();
         }
 
+        SetExitKey(KEY_ESCAPE);
         SaveFileText(cfg.c_str(), const_cast<char *>(formatSettings(set).c_str()));
         for (Texture2D x : {smoke, grain, shot})
             UnloadTexture(x);

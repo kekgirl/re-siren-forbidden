@@ -14,7 +14,7 @@ option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" ON)
 option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" OFF)
 option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
-option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
+option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" OFF)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
 
 if(PS2X_ENABLE_SCCACHE)
@@ -377,6 +377,7 @@ endfunction()
 add_library(ps2_runtime STATIC
     src/lib/game_overrides.cpp
     src/lib/gs/ps2_gif_arbiter.cpp
+    src/lib/siren_report.cpp
     src/lib/ps2_audio.cpp
     src/lib/ps2_audio_vag.cpp
     src/lib/ps2_audio_stream.cpp
@@ -505,6 +506,13 @@ if(MSVC)
     target_compile_options(ps2EntryRunner PRIVATE /FS)
     target_sources(ps2EntryRunner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../assets/icon.rc")
     target_link_options(ps2EntryRunner PRIVATE "/STACK:67108864") # translated functions can need several MB
+endif()
+
+# Crash reports say which version they come from.
+execute_process(COMMAND git describe --always --dirty WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE SIREN_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(SIREN_COMMIT)
+    set_source_files_properties(src/lib/siren_report.cpp PROPERTIES COMPILE_DEFINITIONS "SIREN_COMMIT=\"${SIREN_COMMIT}\"")
 endif()
 
 target_include_directories(ps2_runtime PUBLIC

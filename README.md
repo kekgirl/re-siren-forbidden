@@ -23,16 +23,16 @@ are a launcher, a graphics-card renderer, sound, films, saves and controllers.
 
 ## Screenshots
 
-| Launcher | Resolution | Controls |
+| Launcher | Graphics | Controls |
 |:---:|:---:|:---:|
-| ![Launcher](docs/launcher.png) | ![Resolution](docs/launcher-resolution.png) | ![Controls](docs/launcher-controls.png) |
+| ![Launcher](docs/launcher.png) | ![Graphics](docs/launcher-graphics.png) | ![Controls](docs/launcher-controls.png) |
 
 Only the launcher is shown here, because pictures of the game belong to its owners.
 
 ## Contents
 
 [Getting it running](#getting-it-running) · [Where the game files come from](#where-the-game-files-come-from) ·
-[Features](#features) · [Compatibility](#compatibility) · [Controls](#controls) ·
+[Features](#features) · [Graphics settings](#graphics-settings) · [Compatibility](#compatibility) · [Controls](#controls) ·
 [Settings and saves](#settings-and-saves) · [If something goes wrong](#if-something-goes-wrong) ·
 [How it works](#how-it-works) · [Testing options](#testing-options) · [Credits](#credits-and-licence)
 
@@ -78,22 +78,39 @@ would each need their own.
 - **Sharp text.** The game's writing is redrawn smoothly at the chosen resolution.
 - **Widescreen, with a switch.** 16:9 fills the screen and shows more of the scene; 4:3 keeps the original view with
   black sides. Films stay in 4:3.
-- **Launcher.** Resolution, picture shape, fullscreen, CRT look, disc and controls, before the game starts. It works
-  with the mouse, the keyboard or a controller, and stays in a window.
+- **Launcher.** Graphics, disc and controls, before the game starts. It works with the mouse, the keyboard or a
+  controller, and stays in a window. Every picture setting is on its [Graphics](#graphics-settings) page.
 - **Fullscreen without a border.** F11 switches it while playing.
+- **VSync, brightness, smoother edges and a speed display**, each with its own setting.
 - **CRT look.** Optional scanlines and dark edges. F2 switches it while playing.
 - **Controllers.** Any pad the system knows. PS3 and Switch Pro controllers are also read directly. If the buttons of
   a pad are wrong, the launcher asks for them one by one and remembers them.
 - **Films.** All 84 films of the disc were run to the end and their sound compared with the disc.
 - **Saves.** The memory card is an ordinary folder, easy to copy.
+- **Crash reports.** If the game stops, it leaves a text file to attach to an issue. Nothing is sent by itself.
+
+## Graphics settings
+
+| Setting | Choices | What it does |
+|---|---|---|
+| Display | Fullscreen, window | Fullscreen has no border |
+| Resolution | 1280x720 to 3840x2160 | The size of the picture |
+| Picture | Wide 16:9, original 4:3 | Wide shows more of the scene |
+| VSync | On, off | On, the picture does not tear. Off, the game answers a little faster |
+| Brightness | 50 % to 200 % | 100 % is the original |
+| CRT look | On, off | Scanlines and dark edges |
+| Drawing | High resolution, as on the PS2 | The second is the console's own small picture, enlarged |
+| Smooth edges | On, off | Draws twice as finely, then shrinks. Asks more of the graphics card |
+| Sharp text | On, off | Redraws the writing at the chosen resolution |
+| Show speed | On, off | Pictures per second of the game (50 is normal) and of the screen |
 
 ## Compatibility
 
 | System | Builds | Played |
 |---|---|---|
 | Windows 10 and 11, 64-bit | Yes | First three missions |
-| Linux, x86-64 | Experimental, see the build badge above | **Not yet** |
-| macOS, Intel and Apple Silicon | Experimental, see the build badge above | **Not yet** |
+| Linux, x86-64 | Yes, and the launcher starts (Ubuntu 24.04) | **Not yet** |
+| macOS, Intel and Apple Silicon | Not checked yet | **Not yet** |
 
 The build badge covers everything except the game's own code, which cannot be on GitHub. The graphics card needs
 OpenGL 4.1. If the high-resolution renderer cannot start, the game is drawn by the processor instead, at the original
@@ -116,6 +133,7 @@ Missions after the third have not been played, so expect surprises there. Known 
 |---|---|
 | F11 | Fullscreen or window |
 | F2 | CRT look on or off |
+| F12 | Writes a bug report, and saves a picture |
 
 Controllers can be plugged in at any time. On Windows, a PS3 controller needs the free DsHidMini driver.
 
@@ -127,6 +145,8 @@ Everything is in the `play` folder:
 |---|---|
 | `siren.cfg` | The launcher's settings and the path of the disc image |
 | `mc0` | The memory card. Copy this folder to back up your saves |
+| `log.txt` | The messages of the last session |
+| `crash-....txt`, `report-....txt` | Bug reports. They stay on your computer until you send them |
 
 `siren.cfg` is plain text. Delete it to go back to the default settings, then drop the `.iso` onto the launcher again.
 
@@ -139,7 +159,8 @@ Everything is in the `play` folder:
 | "Filename too long" on Windows | Move this folder to a short path, such as `C:\re-siren` |
 | The compiler runs out of memory | Add `--jobs 2` to the command |
 | "No disc image yet" in the launcher | Drop your `.iso` onto the launcher window |
-| The game behaves oddly | See [BUGS.md](BUGS.md), then open an issue |
+| The game stops by itself | Send the newest `crash-....txt` of the `play` folder: [how to](BUGS.md#reporting-a-problem) |
+| The game behaves oddly | Press F12 when you see it, then send `report-....txt`: [how to](BUGS.md#reporting-a-problem) |
 
 ## How it works
 
@@ -165,6 +186,7 @@ These environment variables are for testing and reports. None is needed to play.
 
 | Variable | Effect |
 |---|---|
+| `PS2X_CRASH=read` | Crashes on purpose while a film plays, to test the reports. Also `abort`, `throw` and `stack` |
 | `PS2X_PERF_LOG=1` | Writes the speed of the game to the log |
 | `PS2X_GL41=1` | Uses the OpenGL 4.1 path, as on macOS, on any system |
 

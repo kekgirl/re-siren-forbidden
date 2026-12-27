@@ -230,8 +230,11 @@ void main(){ int m=int(r[2].x); vec4 v=m==4?vec4(r[2].y):texture(tex,uv); gl_Fra
 )";
 }
 
-bool gsHdPrepare(int scale)
+static bool g_hdText = true;
+
+bool gsHdPrepare(int scale, bool sharpText)
 {
+    g_hdText = sharpText;
     if (scale <= 0 || g_hdWindow)
         return g_hdWindow != nullptr;
     void *const current = glfwGetCurrentContext();
@@ -1186,7 +1189,7 @@ private:
     // A 16-colour picture whose palette is one colour at any strength, from clear to solid, is a set of letters.
     void findLetters(float (&out)[4]) const
     {
-        static const bool on = !std::getenv("PS2X_HD_TEXT") || std::atoi(std::getenv("PS2X_HD_TEXT")) != 0;
+        static const bool on = !std::getenv("PS2X_HD_TEXT") ? g_hdText : std::atoi(std::getenv("PS2X_HD_TEXT")) != 0;
         const auto part = [&](int i, int k) { return float(m_clut[i] >> (8 * k) & 255u); };
         int best = 0, levels = 0;
         bool clear = false;

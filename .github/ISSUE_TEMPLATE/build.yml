@@ -1,0 +1,28 @@
+name: The installation fails
+description: setup.py stops with an error
+title: "[Build] "
+labels: [build]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        First look at [If it stops](https://github.com/kekgirl/re-siren-forbidden/blob/main/docs/BUILDING.md#if-it-stops).
+        Paths in the messages may contain your user name: replace it if you prefer.
+  - type: textarea
+    id: output
+    attributes:
+      label: The last 50 lines or so
+      render: text
+    validations: {required: true}
+  - type: input
+    id: system
+    attributes:
+      label: System, and memory in GB
+      placeholder: "Ubuntu 24.04, 16 GB"
+    validations: {required: true}
+  - type: checkboxes
+    id: disc
+    attributes:
+      label: Disc
+      options:
+        - {label: "My image is the European version, SCES-51920", required: true}

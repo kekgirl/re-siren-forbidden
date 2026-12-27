@@ -1,4 +1,5 @@
 #include "../../../assets/icon_png.h"
+#include "siren_report.h"
 #include <functional>
 #if !defined(_WIN32)
 #include <pthread.h>
@@ -2637,7 +2638,8 @@ void PS2Runtime::run()
         {
             // Enough PS2 picture heights to fill the chosen resolution; PS2X_HD=0 draws with the processor.
             const char *hd = std::getenv("PS2X_HD");
-            gsHdPrepare(hd ? std::atoi(hd) : std::max(2, (siren::g_settings.height + 447) / 448));
+            const siren::Settings &set = siren::g_settings;
+            gsHdPrepare(hd ? std::atoi(hd) : !set.hd ? 0 : std::max(2, (set.height + 447) / 448) * (set.smooth ? 2 : 1), set.text != 0);
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
             backend->SetDisplayRegisters(&m_memory.gs());
@@ -2646,12 +2648,19 @@ void PS2Runtime::run()
             ps2EnableGeometryThread(!geometry || *geometry != '0');
             const char *shape = std::getenv("PS2X_WIDE");
             g_ps2WideScale = (shape ? *shape != '0' : siren::g_settings.wide != 0) ? 0.75f : 1.0f;
+            if (siren::g_settings.vsync)
+            {
+                SetWindowState(FLAG_VSYNC_HINT);
+                SetTargetFPS(2 * std::max(60, GetMonitorRefreshRate(GetCurrentMonitor()))); // only a limit, should the driver refuse
+            }
         }
     }
 
     BigStackThread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        siren::reportThread();
+        siren::reportWatch(&m_debugPc, &m_debugRa);
         // The console always cuts results towards zero, also when it makes a whole number (CVT.W.S, 2.7 -> 2). With the
         // PC's rounding to nearest, the game looked up the neighbouring square of its maps: invisible walls.
         if (!std::getenv("PS2X_ROUND_NEAREST"))
@@ -2667,10 +2676,12 @@ void PS2Runtime::run()
         catch (const std::exception &e)
         {
             std::cerr << "Error during program execution: " << e.what() << std::endl;
+            siren::writeReport("crash", e.what());
         }
         catch (...)
         {
             std::cerr << "Error during program execution: unknown exception" << std::endl;
+            siren::writeReport("crash", "unknown error in the game thread");
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
@@ -2749,6 +2760,10 @@ void PS2Runtime::run()
         {
             ToggleBorderlessWindowed();
         }
+        if (IsKeyPressed(KEY_F12)) // raylib also saves the picture, as screenshot000.png
+        {
+            siren::writeReport("report", "asked for with F12");
+        }
         if (IsKeyPressed(KEY_F2))
         {
             siren::g_settings.crt = !siren::g_settings.crt;
@@ -2776,7 +2791,15 @@ void PS2Runtime::run()
         const bool hd = g_hdFrame.texture != 0u;
         shown = hd ? Texture2D{g_hdFrame.texture, g_hdFrame.width, g_hdFrame.height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8} : frameTex;
         const Rectangle picture = hd ? Rectangle{0.0f, 0.0f, float(shown.width), float(shown.height)} : srcRect;
-        DrawTexturePro(shown, picture, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        const int bright = siren::g_settings.bright; // percent
+        const unsigned char tint = static_cast<unsigned char>(255 * std::min(bright, 100) / 100);
+        DrawTexturePro(shown, picture, dstRect, Vector2{0.0f, 0.0f}, 0.0f, Color{tint, tint, tint, 255});
+        if (bright > 100)
+        {
+            BeginBlendMode(BLEND_ADDITIVE);
+            DrawTexturePro(shown, picture, dstRect, Vector2{0.0f, 0.0f}, 0.0f, Color{255, 255, 255, static_cast<unsigned char>(255 * std::min(bright - 100, 100) / 100)});
+            EndBlendMode();
+        }
         lastFrameRect = picture;
         // PS2X_SHOTS=n: saves the picture every n seconds (works with the screen locked, unlike a recorder).
         static const int shotSeconds = std::getenv("PS2X_SHOTS") ? std::atoi(std::getenv("PS2X_SHOTS")) : 0;
@@ -2807,6 +2830,20 @@ void PS2Runtime::run()
         if (siren::g_settings.crt)
         {
             siren::drawCrt();
+        }
+        if (siren::g_settings.speed)
+        {
+            static uint64_t lastTick = 0;
+            static double lastTime = 0;
+            static int gameSpeed = 0;
+            const uint64_t tickNow = m_memory.gs().vsyncTick;
+            if (GetTime() - lastTime >= 1.0)
+            {
+                gameSpeed = static_cast<int>((tickNow - lastTick) / (GetTime() - lastTime) + 0.5);
+                lastTick = tickNow;
+                lastTime = GetTime();
+            }
+            DrawText(TextFormat("game %d  screen %d", gameSpeed, GetFPS()), 12, 10, std::max(20, GetScreenHeight() / 45), GOLD);
         }
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
