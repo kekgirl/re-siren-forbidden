@@ -9,7 +9,7 @@ jobs:
         os: [windows-2022, ubuntu-24.04, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -23,7 +23,15 @@ jobs:
       - run: python tools/ci_stubs.py
         if: runner.os == 'Windows'
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-      - run: cmake --build build --config Release --parallel 4
+      - name: Compile
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build --config Release --parallel 4 -- $([ "$RUNNER_OS" = Windows ] || echo -k) 2>&1 | tee build.log || {
+            # the errors, shown on the summary page of the run
+            errors=$(grep -E "error( [A-Z]+[0-9]+)?:|undefined reference|Undefined symbols|referenced from|multiple definition" build.log | sort -u | head -60 | cut -c1-330)
+            errors=${errors//'%'/'%25'}; errors=${errors//$'\r'/}; echo "::error::${errors//$'\n'/'%0A'}"; exit 1
+          }
       - name: Start the launcher
         if: runner.os == 'Linux'
         run: |
