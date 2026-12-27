@@ -32,7 +32,6 @@ if(PS2X_ENABLE_SCCACHE)
     endif()
 endif()
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseMode.cmake")
 
 set(PS2X_IS_VITA OFF)
 
@@ -562,9 +561,6 @@ if(PS2X_IS_VITA)
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-    EnableFastReleaseMode(ps2_runtime)
-    EnableFastReleaseMode(ps2EntryRunner)
-
     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
         if(MSVC)
             target_link_options(ps2EntryRunner PRIVATE

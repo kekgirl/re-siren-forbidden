@@ -33,7 +33,6 @@ void registerSirenTableFunctions(PS2Runtime &runtime); // siren_table_functions.
 #include <cstring>
 #endif
 
-#include "siren_overflow.inl"
 
 namespace
 {
@@ -247,7 +246,6 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        if (std::getenv("SIREN_DIAG")) siren_overflow::install();
         registerSirenExtras(runtime); registerSirenSound(runtime); registerSirenFilmEnd(runtime); registerSirenTableFunctions(runtime);
         runtime.run();
 
