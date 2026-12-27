@@ -35,3 +35,17 @@ python3 setup.py "path/to/Forbidden Siren (Europe).iso"
 - **"Filename too long"**: move the folder to a shorter path.
 - **The disc is refused**: only the European version, SCES-51920, is supported.
 - Running the same command again continues where it stopped.
+
+## The Windows package
+
+`tools/package.py` makes a zip for players who have none of these tools. It holds a small program, a part of GCC, the engine
+already compiled, and nothing from the game: the player's PC still translates and builds everything from the disc.
+
+It needs CMake, Ninja, Git, Python and the [MSYS2](https://www.msys2.org) package `mingw-w64-ucrt-x86_64-gcc`. Use a fresh
+copy of the repository, because it refuses a folder that holds a translated game:
+
+```sh
+python tools/package.py --gcc C:/msys64/ucrt64
+```
+
+[PACKAGE.md](PACKAGE.md) is the page players get, and `tools/recomplauncher.json` describes the package to other launchers.

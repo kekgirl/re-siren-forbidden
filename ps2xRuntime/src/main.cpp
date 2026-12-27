@@ -231,6 +231,14 @@ int main(int argc, char *argv[])
         const std::filesystem::path gameDir = std::filesystem::absolute(pathObj).parent_path();
         if (std::getenv("SIREN_FILM"))
             siren::g_settings.disc = argc >= 3 ? argv[2] : "";
+        else if (std::getenv("SIREN_PLAY")) // setup_main.cpp: straight to the game
+        {
+            siren::loadSettings(gameDir.string());
+            if (argc >= 3)
+                siren::g_settings.disc = argv[2];
+            siren::loadPads(gameDir.string());
+            siren::applyWindow(siren::g_settings);
+        }
         else if (!siren::runLauncher(gameDir.string(), argc >= 3 ? argv[2] : ""))
         {
             std::_Exit(0);

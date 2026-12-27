@@ -1,0 +1,260 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Re-Siren Forbidden",
+  "repo": "kekgirl/re-siren-forbidden",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Forbidden Siren disc image (.iso), European version SCES-51920",
+      "help": "Made from your own PlayStation 2 disc. No game files are included.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        }
+      ],
+      "check": {
+        "iso9660": "SCES_519.20"
+      }
+    }
+  ],
+  "prepare": {
+    "program": [
+      "re-siren-forbidden.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "Building the game from your disc",
+    "done": [
+      "{data}/build/version.txt"
+    ]
+  },
+  "start": {
+    "program": [
+      "re-siren-forbidden.exe"
+    ],
+    "args": [
+      "--play",
+      "--game={input:game}"
+    ],
+    "opens": "game"
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/siren.cfg"
+        }
+      ],
+      "new": {
+        "resolution": "1920x1080",
+        "fullscreen": "1",
+        "crt": "1",
+        "wide": "1",
+        "vsync": "1",
+        "smooth": "0",
+        "bright": "100",
+        "speed": "0"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/mc0"
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Display",
+      "help": "Fullscreen has no border.",
+      "choices": [
+        {
+          "label": "Fullscreen",
+          "set": {
+            "fullscreen": "1"
+          }
+        },
+        {
+          "label": "Window",
+          "set": {
+            "fullscreen": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "fullscreen": "1"
+      }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "help": "The size of the picture.",
+      "choices": [
+        {
+          "label": "1280 x 720",
+          "set": {
+            "resolution": "1280x720"
+          }
+        },
+        {
+          "label": "1600 x 900",
+          "set": {
+            "resolution": "1600x900"
+          }
+        },
+        {
+          "label": "1920 x 1080",
+          "set": {
+            "resolution": "1920x1080"
+          }
+        },
+        {
+          "label": "2560 x 1440",
+          "set": {
+            "resolution": "2560x1440"
+          }
+        },
+        {
+          "label": "3840 x 2160",
+          "set": {
+            "resolution": "3840x2160"
+          }
+        }
+      ],
+      "defaults": {
+        "resolution": "1920x1080"
+      }
+    },
+    {
+      "id": "wide",
+      "label": "Picture",
+      "help": "Wide shows more of the scene.",
+      "choices": [
+        {
+          "label": "Wide 16:9",
+          "set": {
+            "wide": "1"
+          }
+        },
+        {
+          "label": "Original 4:3",
+          "set": {
+            "wide": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "wide": "1"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "help": "On, the picture does not tear. Off, the game answers a little faster.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "vsync": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "vsync": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "vsync": "1"
+      }
+    },
+    {
+      "id": "smooth",
+      "label": "Smooth edges",
+      "help": "Draws twice as finely, then shrinks. Asks more of the graphics card.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "smooth": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "smooth": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "smooth": "0"
+      }
+    },
+    {
+      "id": "bright",
+      "label": "Brightness",
+      "help": "100 % is the original.",
+      "slider": {
+        "key": "bright",
+        "min": 50,
+        "max": 200,
+        "step": 10,
+        "format": "%g"
+      },
+      "defaults": {
+        "bright": "100"
+      }
+    },
+    {
+      "id": "crt",
+      "label": "CRT look",
+      "help": "Scanlines and dark edges. F2 switches it while playing.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "crt": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "crt": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "crt": "1"
+      }
+    },
+    {
+      "id": "speed",
+      "label": "Show speed",
+      "help": "Pictures per second of the game (50 is normal) and of the screen.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "speed": "1"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "speed": "0"
+          }
+        }
+      ],
+      "defaults": {
+        "speed": "0"
+      }
+    }
+  ]
+}

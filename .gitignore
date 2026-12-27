@@ -12,3 +12,4 @@
 *.iso
 SCES_*
 __pycache__/
+/package/

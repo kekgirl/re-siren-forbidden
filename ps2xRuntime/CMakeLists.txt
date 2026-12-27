@@ -257,7 +257,8 @@ elseif(WIN32)
 
     set(FFMPEG_PREBUILT_TAG "n7.1-241205")
     set(FFMPEG_PREBUILT_URL
-        "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip")
+        "https://github.com/System233/ffmpeg-msvc-prebuilt/releases/download/${FFMPEG_PREBUILT_TAG}/ffmpeg-${FFMPEG_PREBUILT_TAG}-lgpl-amd64-shared.zip"
+        CACHE STRING "Where the FFmpeg libraries come from")
 
     set(FFMPEG_PREFIX_DIR "${CMAKE_BINARY_DIR}/ThirdParty/ffmpeg-prefix")
     set(FFMPEG_SOURCE_DIR "${FFMPEG_PREFIX_DIR}/src/ffmpeg_external")
@@ -498,6 +499,17 @@ if(PS2X_DEFAULT_BOOT_ELF_DEFINE)
     target_compile_definitions(ps2EntryRunner PRIVATE
         PS2X_DEFAULT_BOOT_ELF="${PS2X_DEFAULT_BOOT_ELF_DEFINE}"
     )
+endif()
+
+# The program players start in the Windows package. See tools/package.py.
+if(MINGW)
+    enable_language(RC)
+    add_executable(siren_setup EXCLUDE_FROM_ALL src/setup_main.cpp src/lib/siren_hid.cpp ../assets/package.rc)
+    target_include_directories(siren_setup PRIVATE include)
+    target_compile_definitions(siren_setup PRIVATE UNICODE _UNICODE)
+    target_link_options(siren_setup PRIVATE -static -s -mwindows)
+    target_link_libraries(siren_setup PRIVATE raylib setupapi hid)
+    set_target_properties(siren_setup PROPERTIES OUTPUT_NAME "re-siren-forbidden" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/setup")
 endif()
 
 set_target_properties(ps2EntryRunner PROPERTIES OUTPUT_NAME "re-siren-forbidden")

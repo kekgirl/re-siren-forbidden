@@ -24,31 +24,72 @@ namespace siren
 
     inline Settings g_settings; // the running game reads crt from here
 
-    // Line 1: "WxH fullscreen=N crt=N wide=N vsync=N smooth=N bright=N speed=N", line 2: disc path. Anything malformed keeps the defaults.
+    // Set by setup_main.cpp: the game still has to be built from the disc, and Play does that first.
+    struct BuildState
+    {
+        bool running = false, ready = false;
+        float progress = 0;
+        std::string text, error;
+    };
+    struct Build
+    {
+        std::function<void(const std::string &)> start;
+        std::function<BuildState()> poll;
+    };
+    inline Build g_build;
+
+    // siren.cfg: one "name=value" per line. The first versions had "1920x1080 fullscreen=1 ..." and the disc's path on
+    // the second line. Anything malformed keeps the defaults.
     inline Settings parseSettings(const std::string &text)
     {
-        Settings s, r;
-        const size_t eol = text.find('\n');
-        if (std::sscanf(text.c_str(), "%dx%d fullscreen=%d crt=%d wide=%d vsync=%d smooth=%d bright=%d speed=%d", &r.width, &r.height, &r.fullscreen,
-                        &r.crt, &r.wide, &r.vsync, &r.smooth, &r.bright, &r.speed) >= 3 &&
-            r.width >= 640 && r.width <= 7680 && r.height >= 480 && r.height <= 4320)
+        Settings s;
+        const std::pair<const char *, int Settings::*> flags[] = {{"fullscreen=", &Settings::fullscreen}, {"crt=", &Settings::crt},
+            {"wide=", &Settings::wide}, {"vsync=", &Settings::vsync}, {"smooth=", &Settings::smooth}, {"speed=", &Settings::speed}};
+        const bool old = text.find("resolution=") == std::string::npos;
+        for (size_t at = 0, line = 0; at < text.size(); ++line)
         {
-            s = r;
-            for (int Settings::*flag : {&Settings::fullscreen, &Settings::crt, &Settings::wide, &Settings::vsync, &Settings::smooth, &Settings::speed})
-                s.*flag = r.*flag != 0;
-            s.bright = std::clamp(r.bright, 50, 200);
+            const size_t end = std::min(text.find('\n', at), text.size());
+            std::string rest = text.substr(at, end - at);
+            at = end + 1;
+            rest.erase(rest.find_last_not_of("\r") + 1);
+            if (rest.rfind("disc=", 0) == 0 || (old && line == 1))
+            {
+                s.disc = old ? rest : rest.substr(5);
+                continue;
+            }
+            for (size_t p = 0; p < rest.size(); p = rest.find(' ', p) == std::string::npos ? rest.size() : rest.find(' ', p) + 1)
+            {
+                const char *word = rest.c_str() + p;
+                int a = 0, b = 0;
+                if ((std::sscanf(word, "resolution=%dx%d", &a, &b) == 2 || std::sscanf(word, "%dx%d", &a, &b) == 2) &&
+                    a >= 640 && a <= 7680 && b >= 480 && b <= 4320)
+                    s.width = a, s.height = b;
+                if (std::sscanf(word, "bright=%d", &a) == 1)
+                    s.bright = std::clamp(a, 50, 200);
+                for (const auto &[name, flag] : flags)
+                    if (std::strncmp(word, name, std::strlen(name)) == 0 && std::sscanf(word + std::strlen(name), "%d", &a) == 1)
+                        s.*flag = a != 0;
+            }
         }
-        if (eol != std::string::npos)
-            s.disc = text.substr(eol + 1, text.find_first_of("\r\n", eol + 1) - eol - 1);
         return s;
     }
 
     inline std::string formatSettings(const Settings &s)
     {
-        return std::to_string(s.width) + "x" + std::to_string(s.height) + " fullscreen=" + std::to_string(s.fullscreen) +
-               " crt=" + std::to_string(s.crt) + " wide=" + std::to_string(s.wide) + " vsync=" + std::to_string(s.vsync) +
-               " smooth=" + std::to_string(s.smooth) + " bright=" + std::to_string(s.bright) +
-               " speed=" + std::to_string(s.speed) + "\n" + s.disc + "\n";
+        return "resolution=" + std::to_string(s.width) + "x" + std::to_string(s.height) + "\nfullscreen=" + std::to_string(s.fullscreen) +
+               "\ncrt=" + std::to_string(s.crt) + "\nwide=" + std::to_string(s.wide) + "\nvsync=" + std::to_string(s.vsync) +
+               "\nsmooth=" + std::to_string(s.smooth) + "\nbright=" + std::to_string(s.bright) +
+               "\nspeed=" + std::to_string(s.speed) + "\ndisc=" + s.disc + "\n";
+    }
+
+    inline void loadSettings(const std::string &dir)
+    {
+        const std::string cfg = dir + "/siren.cfg";
+        if (char *saved = FileExists(cfg.c_str()) ? LoadFileText(cfg.c_str()) : nullptr)
+        {
+            g_settings = parseSettings(saved);
+            UnloadFileText(saved);
+        }
     }
 
     inline void applyWindow(const Settings &s)
@@ -147,11 +188,7 @@ namespace siren
     {
         const std::string cfg = dir + "/siren.cfg";
         Settings &set = g_settings;
-        if (char *saved = FileExists(cfg.c_str()) ? LoadFileText(cfg.c_str()) : nullptr)
-        {
-            set = parseSettings(saved);
-            UnloadFileText(saved);
-        }
+        loadSettings(dir);
         if (!discArg.empty())
             set.disc = discArg;
 
@@ -261,16 +298,19 @@ namespace siren
         int at = Play, frame = 0;
         float needle = Play;
         bool start = false, done = false;
+        BuildState build;
 
         while (!done && !WindowShouldClose())
         {
             if (onFrame && !onFrame(frame++))
                 break;
+            if (g_build.poll)
+                build = g_build.poll();
             if (IsFileDropped())
             {
                 FilePathList files = LoadDroppedFiles();
-                if (files.count && IsFileExtension(files.paths[0], ".iso;.bin"))
-                    set.disc = files.paths[0], at = Disc, pageOn = false;
+                if (files.count && IsFileExtension(files.paths[0], ".iso;.bin") && !build.running)
+                    set.disc = files.paths[0], at = g_build.start ? Play : Disc, pageOn = false;
                 UnloadDroppedFiles(files);
             }
             const bool discOk = !set.disc.empty() && FileExists(set.disc.c_str());
@@ -387,6 +427,11 @@ namespace siren
                 setup = Setup{};
                 setupOn = true;
                 act = false;
+            }
+            else if (act && at == Play && g_build.start && !build.ready)
+            {
+                if (discOk && !build.running)
+                    g_build.start(set.disc);
             }
             else if (act && (at == Play || at == Quit))
                 start = at == Play, done = true;
@@ -521,6 +566,15 @@ namespace siren
             case Play:
                 value = "Begin";
                 hint = discOk ? "Press Enter or click" : "No disc image yet. Drop your .iso onto this window";
+                if (build.running)
+                {
+                    value = TextFormat("%d %%", int(build.progress * 100));
+                    hint = build.text + ". Only this once, for a few minutes";
+                }
+                else if (!build.error.empty())
+                    value = "Press Enter to try again", hint = build.error;
+                else if (g_build.start && !build.ready && discOk)
+                    value = "Build the game", hint = "From your disc image, only this once. Press Enter or click";
                 break;
             case Graphics:
                 value = pageOn ? rowNames[row] : "Graphics";
@@ -566,7 +620,15 @@ namespace siren
             while (size > 18 && MeasureTextEx(ui, value.c_str(), size * u, 0).x > 800 * u)
                 size -= 2;
             text(ui, value, 550, 412 - size / 2, size, {gold.r, gold.g, gold.b, clear});
-            text(plain, hint, 550, 444, 17, {200, 200, 200, clear});
+            float hintSize = 17;
+            while (hintSize > 11 && MeasureTextEx(plain, hint.c_str(), hintSize * u, 0).x > 1040 * u)
+                hintSize -= 1;
+            text(plain, hint, 550, 444, hintSize, {200, 200, 200, clear});
+            if (build.running && at == Play)
+            {
+                DrawRectangleRec({X(350), Y(478), 400 * u, 3 * u}, {60, 60, 60, 255});
+                DrawRectangleRec({X(350), Y(478), 400 * u * build.progress, 3 * u}, gold);
+            }
             // Dial
             DrawRectangleGradientV(0, int(Y(492)), int(W), int(H - Y(492)) + 1, {0, 0, 0, 0}, {0, 0, 0, 230});
             for (int i = -10; i <= Count * 10; ++i)
