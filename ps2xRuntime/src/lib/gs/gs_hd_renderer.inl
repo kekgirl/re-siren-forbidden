@@ -72,6 +72,9 @@ namespace
     X(void *, FenceSync, unsigned, unsigned)                                                                           \
     X(void, WaitSync, void *, unsigned, uint64_t)                                                                      \
     X(void, DeleteSync, void *)                                                                                        \
+    X(void, DrawBuffers, int, const unsigned *)                                                                        \
+    X(unsigned, CheckFramebufferStatus, unsigned)                                                                      \
+    X(const char *, GetString, unsigned)                                                                               \
     X(unsigned, GetError, void)                                                                                        \
     X(void, Flush, void)
     struct HdGl
@@ -88,11 +91,21 @@ namespace
             // OpenGL 4.5. Macs stop at 4.1: there the pixel shader writes the depth instead. PS2X_GL41=1 forces that way.
             if (!std::getenv("PS2X_GL41"))
                 ClipControl = reinterpret_cast<decltype(ClipControl)>(glfwGetProcAddress("glClipControl"));
+            DebugMessageCallback = reinterpret_cast<decltype(DebugMessageCallback)>(glfwGetProcAddress("glDebugMessageCallback"));
             return ok;
         }
         void(HD_API *ClipControl)(unsigned, unsigned) = nullptr;
+        void(HD_API *DebugMessageCallback)(void(HD_API *)(unsigned, unsigned, unsigned, unsigned, int, const char *, const void *), const void *) = nullptr;
     };
     HdGl gl;
+
+    // PS2X_GL_DEBUG=1: the driver says what it finds wrong or slow, each message once.
+    void HD_API hdMessage(unsigned, unsigned type, unsigned id, unsigned severity, int, const char *text, const void *)
+    {
+        static std::unordered_map<unsigned, unsigned> seen;
+        if (severity != 0x826B && seen[id]++ == 0) // not the plain notes
+            std::fprintf(stderr, "[gl] type %x id %x: %s\n", type, id, text);
+    }
 
     enum : unsigned
     {
@@ -242,6 +255,7 @@ bool gsHdPrepare(int scale)
     glfwWindowHint(0x00022002, 4);     // GLFW_CONTEXT_VERSION_MAJOR
     glfwWindowHint(0x00022003, 5);     // GLFW_CONTEXT_VERSION_MINOR
     glfwWindowHint(0x00022008, 0x00032001); // core profile
+    glfwWindowHint(0x00022007, std::getenv("PS2X_GL_DEBUG") != nullptr); // GLFW_CONTEXT_DEBUG
     g_hdWindow = std::getenv("PS2X_GL41") ? nullptr : glfwCreateWindow(16, 16, "gs", nullptr, current);
     if (!g_hdWindow)
     {
@@ -292,6 +306,12 @@ public:
         glfwMakeContextCurrent(g_hdWindow);
         if (gl.ClipControl)
             gl.ClipControl(0x8CA1, 0x935F); // lower left, depth 0..1
+        if (gl.DebugMessageCallback && std::getenv("PS2X_GL_DEBUG"))
+        {
+            gl.Enable(0x8242); // reported at the call itself
+            gl.DebugMessageCallback(hdMessage, nullptr);
+        }
+        std::fprintf(stderr, "[hd] card: %s | %s\n", gl.GetString(0x1F01), gl.GetString(0x1F02));
         gl.Enable(kGlScissorTest);
         gl.Enable(kGlDepthClamp);
         gl.PixelStorei(0x0CF5, 4);
@@ -493,7 +513,8 @@ public:
         // Forget textures not used for a while.
         if (m_frame % 64u == 0u)
             for (auto it = m_textures.begin(); it != m_textures.end();)
-                if (it->second.used + (m_textureBytes > 768ull << 20 ? 30u : 600u) < m_frame)
+                // Films make a new picture 25 times a second: kept for long, they filled a small card's memory.
+                if (it->second.used + (m_textureBytes > 768ull << 20 || it->second.bytes >= 1u << 20 ? 30u : 600u) < m_frame)
                 {
                     gl.DeleteTextures(1, &it->second.tex);
                     m_textureBytes -= it->second.bytes;
@@ -501,11 +522,17 @@ public:
                 }
                 else
                     ++it;
+        if (m_frame % 50u == 0u && m_errors < 20u)
+            if (const unsigned error = gl.GetError())
+            {
+                ++m_errors;
+                std::fprintf(stderr, "[hd] graphics card error %x, textures %.0f MB\n", error, m_textureBytes / 1048576.0);
+            }
         static const bool stats = std::getenv("PS2X_HD_STATS") != nullptr;
         if (stats && m_frame % 50u == 0u)
         {
-            std::fprintf(stderr, "[hd] 50 frames: draws %u vertices %u | textures made %u (%.1f ms) alive %zu %.0f MB | readbacks %u (%.1f ms) loads %u fills %u clamps %u | odd %x | gl error %x\n",
-                         n.draws, n.vertices, n.textures, n.textureMs, m_textures.size(), m_textureBytes / 1048576.0, n.readbacks, n.readMs, n.loads, n.fills, n.clamps, n.odd, gl.GetError());
+            std::fprintf(stderr, "[hd] 50 frames: draws %u vertices %u | textures made %u (%.1f ms) alive %zu %.0f MB | readbacks %u (%.1f ms) loads %u fills %u clamps %u | odd %x \n",
+                         n.draws, n.vertices, n.textures, n.textureMs, m_textures.size(), m_textureBytes / 1048576.0, n.readbacks, n.readMs, n.loads, n.fills, n.clamps, n.odd);
             n = {};
         }
     }
@@ -531,7 +558,7 @@ private:
         uint32_t fbp = 0, fbw = 0, psm = 0;
         int w = 0, h = 0; // PS2 pixels
         unsigned tex = 0;
-        bool over = false; // additive drawing may have left values above 1
+        Box over{1 << 30, 1 << 30, -1, -1}; // where additive drawing may have left values above 1
         std::array<uint64_t, kPages> ver{};
     };
     struct Texture
@@ -560,6 +587,7 @@ private:
     std::unordered_map<uint64_t, Texture> m_textures;
     std::unordered_map<uint64_t, Content> m_contents;
     uint64_t m_textureBytes = 0;
+    unsigned m_errors = 0;
     Key m_key{};
     GSDrawState m_state{};
     std::array<uint32_t, 256> m_clut{};
@@ -637,6 +665,8 @@ private:
         // Attached every time: texture names can be reused after a delete.
         gl.FramebufferTexture2D(kGlFramebuffer, kGlColor0, kGlTexture2D, color, 0);
         gl.FramebufferTexture2D(kGlFramebuffer, kGlDepth0, kGlTexture2D, depth, 0);
+        const unsigned draw = color ? kGlColor0 : 0u; // some drivers refuse a depth-only surface otherwise
+        gl.DrawBuffers(1, &draw);
     }
 
     // dst and src are fractions of the whole surface, top row first.
@@ -707,7 +737,8 @@ private:
         t->w = int(fbw) * 64;
         t->h = h;
         t->tex = texture(depth ? kGlDepth32f : kGlRgba16f, t->w * S, t->h * S, !depth);
-        std::fprintf(stderr, "[hd] target %s %x/%u/%u\n", depth ? "depth" : "colour", fbp, fbw, psm);
+        bindFbo(depth ? 0 : t->tex, depth ? t->tex : 0);
+        std::fprintf(stderr, "[hd] target %s %x/%u/%u, %d x %d, state %x\n", depth ? "depth" : "colour", fbp, fbw, psm, t->w * S, t->h * S, gl.CheckFramebufferStatus(kGlFramebuffer));
         m_targets.push_back(std::move(t));
         return *m_targets.back();
     }
@@ -1283,12 +1314,14 @@ private:
                 df = kGlSrc1Color;
             }
         }
-        if (s.prim.abe && color.over && !additive && !(A == 2u && B == 2u))
+        Box &bright = color.over;
+        if (s.prim.abe && bright.x0 <= area.x1 && bright.x1 >= area.x0 && bright.y0 <= area.y1 && bright.y1 >= area.y0 && !additive && !(A == 2u && B == 2u))
         {
-            // The PS2 stops at white after each primitive; do the same before mixing with what is there.
+            // The PS2 stops at white after each primitive; do the same before mixing with what is there. All of the
+            // bright part at once, so that the next drawings find nothing left to do.
             bindFbo(color.tex, 0);
             gl.Viewport(0, 0, color.w * S, color.h * S);
-            gl.Scissor(area.x0 * S, area.y0 * S, (area.x1 - area.x0 + 1) * S, (area.y1 - area.y0 + 1) * S);
+            gl.Scissor(bright.x0 * S, bright.y0 * S, (bright.x1 - bright.x0 + 1) * S, (bright.y1 - bright.y0 + 1) * S);
             gl.ColorMask(1, 1, 1, 0);
             gl.Disable(kGlDepthTest);
             gl.Enable(kGlBlend);
@@ -1297,6 +1330,7 @@ private:
             quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 1.0f);
             gl.BlendEquationSeparate(kGlMax, kGlMax);
             quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 0.0f);
+            bright = {1 << 30, 1 << 30, -1, -1};
             ++n.clamps;
         }
 
@@ -1329,8 +1363,7 @@ private:
         }
         gl.BufferSubData(kGlArrayBuffer, m_offset, bytes, m_verts.data());
         gl.UseProgram(m_program);
-        if (tex)
-            gl.BindTexture(kGlTexture2D, tex);
+        gl.BindTexture(kGlTexture2D, tex); // also when there is none: the surface drawn on must never stay bound
         const uint32_t mask = c.frame.fbmsk;
         const bool alphaWrites = (mask >> 24) != 0xFFu && !is24(c.frame.psm);
         const bool target24 = scaled && c.tex0.psm == GS_PSM_CT24;
@@ -1355,7 +1388,8 @@ private:
         m_offset += bytes;
         ++n.draws;
         n.vertices += unsigned(m_verts.size());
-        color.over |= over;
+        if (over)
+            bright = {std::min(bright.x0, area.x0), std::min(bright.y0, area.y0), std::max(bright.x1, area.x1), std::max(bright.y1, area.y1)};
         eachTargetPage(color, area, [&](uint32_t p, int, int, int, int) { color.ver[p] = m_ver[p] = m_texVer[p] = ++m_clock; });
         if (depth && writesDepth && (passes[0].depth || count > 1))
             eachTargetPage(*depth, area, [&](uint32_t p, int, int, int, int) { depth->ver[p] = m_ver[p] = m_texVer[p] = ++m_clock; });
