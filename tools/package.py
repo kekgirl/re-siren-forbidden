@@ -58,7 +58,7 @@ def main():
     common = ['-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_COMPILER=' + gcc.replace('\\', '/') + '/bin/gcc.exe',
               '-DCMAKE_CXX_COMPILER=' + gxx.replace('\\', '/'), '-DPS2X_ENABLE_SCCACHE=OFF', '-DCMAKE_C_FLAGS=' + ' '.join(private), '-DCMAKE_CXX_FLAGS=' + ' '.join(private), *args.cmake]
     r, g = os.path.join(build, 'r'), os.path.join(build, 'g')
-    run('cmake', '-S', ROOT, '-B', r, *common, '-DPS2X_BUILD_RUNTIME=OFF', '-DCMAKE_EXE_LINKER_FLAGS=-static -s')
+    run('cmake', '-S', ROOT, '-B', r, *common, '-DPS2X_BUILD_RUNTIME=OFF', '-DENABLE_DECOMPRESSION=OFF', '-DCMAKE_EXE_LINKER_FLAGS=-static -s')
     run('cmake', '--build', r, '--target', 'ps2_recomp', '--parallel', args.jobs)
     run('cmake', '-S', ROOT, '-B', g, *common, '-DPS2X_BUILD_RECOMP=OFF')
     run('cmake', '--build', g, '--target', 'ps2_runtime', 'ps2_iop', 'imgui', 'rlImGui', 'siren_setup', 'ffmpeg_external', '--parallel', args.jobs)
@@ -70,6 +70,10 @@ def main():
         shutil.rmtree(top)
     copy(os.path.join(g, 'setup', 're-siren-forbidden.exe'), os.path.join(top, 're-siren-forbidden.exe'))
     copy(os.path.join(r, 'ps2xRecomp', 'ps2_recomp.exe'), os.path.join(builder, 'ps2_recomp.exe'))
+    for program in (os.path.join(top, 're-siren-forbidden.exe'), os.path.join(builder, 'ps2_recomp.exe')):
+        for name in imports(program, objdump):  # a library found on this PC would be missing on the player's
+            if os.path.exists(os.path.join(gcc, 'bin', name)):
+                sys.exit('%s needs %s, which players do not have.' % (program, name))
     for name in ('prepare.py', 'generate.py', 'vu2cpp.py', 'disc.py'):
         copy(os.path.join(ROOT, 'tools', name), os.path.join(builder, 'tools', name))
     shutil.copytree(os.path.join(ROOT, 'config'), os.path.join(builder, 'config'))
