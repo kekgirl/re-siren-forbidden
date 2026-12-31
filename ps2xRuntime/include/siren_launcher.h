@@ -22,6 +22,18 @@ namespace siren
         std::string disc; // UTF-8 path of the disc image
     };
 
+    // Width over height of the picture: the original 4:3, 16:9, or the screen's own shape between 4:3 and 32:9.
+    enum { Original43, FitScreen, Wide169, Shapes };
+    inline float pictureShape(int wide, float screen)
+    {
+        return wide == Original43 ? 4.0f / 3.0f : wide == Wide169 ? 16.0f / 9.0f : std::clamp(screen, 4.0f / 3.0f, 32.0f / 9.0f);
+    }
+    inline float shapeOf(const char *text) // "21:9", or 0 when it is not a shape
+    {
+        float w = 0, h = 0;
+        return text && std::sscanf(text, "%f:%f", &w, &h) == 2 && w > 0 && h > 0 ? std::clamp(w / h, 4.0f / 3.0f, 32.0f / 9.0f) : 0.0f;
+    }
+
     inline Settings g_settings; // the running game reads crt from here
 
     // Set by setup_main.cpp: the game still has to be built from the disc, and Play does that first.
@@ -68,7 +80,7 @@ namespace siren
                     s.bright = std::clamp(a, 50, 200);
                 for (const auto &[name, flag] : flags)
                     if (std::strncmp(word, name, std::strlen(name)) == 0 && std::sscanf(word + std::strlen(name), "%d", &a) == 1)
-                        s.*flag = a != 0;
+                        s.*flag = flag == &Settings::wide ? std::clamp(a, 0, Shapes - 1) : a != 0;
             }
         }
         return s;
@@ -194,11 +206,14 @@ namespace siren
 
         const int mon = GetCurrentMonitor();
         std::vector<std::pair<int, int>> modes;
-        for (auto m : {std::pair{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}})
-            if (m.first <= GetMonitorWidth(mon) && m.second <= GetMonitorHeight(mon))
+        const std::pair own{GetMonitorWidth(mon), GetMonitorHeight(mon)};
+        for (auto m : {std::pair{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1080}, {2560, 1440}, {3440, 1440}, {3840, 1080}, {3840, 2160}, {5120, 1440}})
+            if (m.first <= own.first && m.second <= own.second && (m.first * 9 <= m.second * 16 || own.first > own.second * 2))
                 modes.push_back(m);
         if (modes.empty())
             modes.push_back({1280, 720});
+        if (own.first > own.second * 2 && modes.back() != own && own.first <= 7680 && own.second <= 4320)
+            modes.push_back(own); // an ultra-wide screen of another size
         int mode = int(modes.size()) - 1;
         for (int i = 0; i < int(modes.size()); ++i)
             if (modes[i] == std::pair{set.width, set.height})
@@ -253,7 +268,7 @@ namespace siren
             {
             case Display: return set.fullscreen ? "Fullscreen" : "Window";
             case Resolution: return std::to_string(set.width) + " x " + std::to_string(set.height);
-            case Shape: return set.wide ? "Wide 16:9" : "Original 4:3";
+            case Shape: return set.wide == FitScreen ? "Fit the screen" : set.wide ? "Wide 16:9" : "Original 4:3";
             case VSync: return set.vsync ? "On" : "Off";
             case Bright: return std::to_string(set.bright) + " %";
             case Crt: return set.crt ? "On" : "Off";
@@ -267,7 +282,8 @@ namespace siren
             {
             case Display: return "Fullscreen has no border. F11 switches it while playing";
             case Resolution: return "The size of the picture, in fullscreen as in a window";
-            case Shape: return set.wide ? "Fills the screen and shows more of the scene. Films stay 4:3" : "As on the PS2, with black sides on a wide screen";
+            case Shape: return set.wide == FitScreen ? "Any shape up to 32:9: the wider the screen, the more you see. Films stay 4:3" :
+                               set.wide ? "Shows more of the scene than 4:3. Films stay 4:3" : "As on the PS2, with black sides on a wide screen";
             case VSync: return set.vsync ? "Waits for the screen: no torn picture" : "Answers a little faster, but the picture can tear";
             case Bright: return "The game is meant to be dark. 100 % is the original";
             case Crt: return "Scanlines and dark edges, here and in the game. F2 switches it while playing";
@@ -285,7 +301,7 @@ namespace siren
                 mode = (mode + by + int(modes.size())) % int(modes.size());
                 std::tie(set.width, set.height) = modes[mode];
                 break;
-            case Shape: set.wide = !set.wide; break;
+            case Shape: set.wide = (set.wide + by + Shapes) % Shapes; break;
             case VSync: set.vsync = !set.vsync; break;
             case Bright: set.bright = std::clamp(set.bright / 10 * 10 + 10 * by, 50, 200); break;
             case Crt: set.crt = !set.crt; break;

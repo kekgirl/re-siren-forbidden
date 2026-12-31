@@ -2639,18 +2639,20 @@ void PS2Runtime::run()
         const char *asyncSetting = std::getenv("PS2X_GS_ASYNC");
         if (!asyncSetting || asyncSetting[0] != '0')
         {
-            // Enough PS2 picture heights to fill the chosen resolution; PS2X_HD=0 draws with the processor.
+            // Enough PS2 picture heights to fill the chosen resolution, a little more for very wide ones; PS2X_HD=0 draws with the processor.
             const char *hd = std::getenv("PS2X_HD");
             const siren::Settings &set = siren::g_settings;
-            gsHdPrepare(hd ? std::atoi(hd) : std::max(2, (set.height + 447) / 448) * (set.smooth ? 2 : 1));
+            gsHdPrepare(hd ? std::atoi(hd) : std::max({2, (set.height + 447) / 448, (set.width + 799) / 800}) * (set.smooth ? 2 : 1));
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
             backend->SetDisplayRegisters(&m_memory.gs());
             m_gs.setRasterBackend(std::move(backend));
             const char *geometry = std::getenv("PS2X_VU_THREAD");
             ps2EnableGeometryThread(!geometry || *geometry != '0');
-            const char *shape = std::getenv("PS2X_WIDE");
-            g_ps2WideScale = (shape ? *shape != '0' : siren::g_settings.wide != 0) ? 0.75f : 1.0f;
+            const int monitor = GetCurrentMonitor();
+            const float screen = set.fullscreen ? float(GetMonitorWidth(monitor)) / float(std::max(1, GetMonitorHeight(monitor))) : float(set.width) / float(set.height);
+            const float forced = siren::shapeOf(std::getenv("PS2X_WIDE")); // "21:9"
+            g_ps2WideScale = 4.0f / 3.0f / (forced > 0.0f ? forced : siren::pictureShape(set.wide, screen));
             if (siren::g_settings.vsync)
             {
                 SetWindowState(FLAG_VSYNC_HINT);
@@ -2778,11 +2780,18 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        // A TV shows every mode (640x256, 512x512...) as a 4:3 picture; the wide view is made to be stretched to 16:9.
+        // A TV shows every mode (640x256, 512x512...) as a 4:3 picture; the wide view is made to be stretched to its shape.
+        // Menus, maps and texts alone have no 3D: they keep the shape they were drawn for.
+        static uint32_t pieces = 0;
+        static uint64_t lastPiece = 0;
+        if (const uint32_t now = g_ps2Pieces3D.load(std::memory_order_relaxed); now != pieces)
+            pieces = now, lastPiece = m_memory.gs().vsyncTick;
+        const bool scene = m_memory.gs().vsyncTick - lastPiece < 5u;
+        g_ps2Scene.store(scene, std::memory_order_relaxed);
         const long long nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::steady_clock::now().time_since_epoch()).count();
-        const bool wide = g_ps2WideScale < 1.0f && nowMs - g_ps2LastMovieFrame.load(std::memory_order_relaxed) > 300;
-        const float aspect = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+        const bool wide = scene && nowMs - g_ps2LastMovieFrame.load(std::memory_order_relaxed) > 300;
+        const float aspect = 4.0f / 3.0f / (wide ? g_ps2WideScale : 1.0f);
         const float dstHeight = std::min(screenHeight, screenWidth / aspect);
         const float dstWidth = dstHeight * aspect;
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
@@ -2814,7 +2823,7 @@ void PS2Runtime::run()
             std::remove("shot.now");
             Image still = LoadImageFromTexture(shown);
             ImageCrop(&still, picture);
-            ImageResize(&still, 1920, 1080);
+            ImageResize(&still, int(1080 * aspect), 1080);
             ImageFormat(&still, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
             ExportImage(still, "shot_part.png");
             UnloadImage(still);

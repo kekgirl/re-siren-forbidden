@@ -86,11 +86,12 @@ would each need their own.
 
 - **Native code.** The main processor's functions are translated ahead of time and run as ordinary compiled code.
   The graphics program of the console's vector unit is translated too. No console BIOS is needed.
-- **High resolution.** The scene is drawn by the graphics card at 1280x720, 1600x900, 1920x1080, 2560x1440 or
-  3840x2160, not enlarged afterwards.
+- **High resolution.** The scene is drawn by the graphics card at 1280x720, 1600x900, 1920x1080, 2560x1440,
+  3840x2160 or the size of an ultra-wide screen, not enlarged afterwards.
 - **Sharp text.** The game's writing is redrawn smoothly at the chosen resolution.
-- **Widescreen, with a switch.** 16:9 fills the screen and shows more of the scene; 4:3 keeps the original view with
-  black sides. Films stay in 4:3.
+- **Widescreen and ultra-wide, with a switch.** The view follows the shape of your screen, 16:9, 21:9, up to 32:9: the
+  wider the screen, the more of the scene you see. Menus, maps, texts and films keep the shape they were drawn for. 4:3
+  keeps the original view with black sides.
 - **Launcher.** Graphics, disc and controls, before the game starts. It works with the mouse, the keyboard or a
   controller, and stays in a window. Every picture setting is on its [Graphics](#graphics-settings) page.
 - **Fullscreen without a border.** F11 switches it while playing.
@@ -107,8 +108,8 @@ would each need their own.
 | Setting | Choices | What it does |
 |---|---|---|
 | Display | Fullscreen, window | Fullscreen has no border |
-| Resolution | 1280x720 to 3840x2160 | The size of the picture |
-| Picture | Wide 16:9, original 4:3 | Wide shows more of the scene |
+| Resolution | 1280x720 to 3840x2160, ultra-wide up to 5120x1440 and the size of your screen | The size of the picture |
+| Picture | Fit the screen (up to 32:9), wide 16:9, original 4:3 | Wide shows more of the scene |
 | VSync | On, off | On, the picture does not tear. Off, the game answers a little faster |
 | Smooth edges | On, off | Draws twice as finely, then shrinks. Asks more of the graphics card |
 | Brightness | 50 % to 200 % | 100 % is the original |

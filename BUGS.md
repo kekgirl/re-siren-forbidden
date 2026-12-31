@@ -2,7 +2,7 @@
 
 - Missions after the third have been opened and looked at, but not played from start to finish.
 - Linux has not been played. macOS is not supported yet.
-- In 16:9, menu text and other flat pictures are stretched sideways.
+- Drawn with the processor (`PS2X_HD=0`), texts over a wide scene are stretched sideways.
 - The last half second or so of a film's sound can be missing. The game itself does not send it.
 - On macOS the program has no icon yet.
 - The game's own "Screen Position" option does not move the picture.

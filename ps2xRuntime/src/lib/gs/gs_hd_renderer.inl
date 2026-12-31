@@ -5,6 +5,7 @@
 // memory holds, Target::ver = what a render target holds. Pages move between them only when someone needs them.
 
 #include "runtime/gs/gs_hd_frame.h"
+#include "runtime/ps2_widescreen.h"
 
 extern "C"
 {
@@ -1139,6 +1140,20 @@ private:
                 u1 = u0 + x1 - x0;
             if (!s.linearFilter && v1 - v0 > y1 - y0 && v1 - v0 <= y1 - y0 + 1.0f)
                 v1 = v0 + y1 - y0;
+            // Over a wide scene, texts and their frames are drawn in front of everything, for 4:3: narrower around the middle,
+            // the stretched picture shows them as they were. What covers the whole width (fades) stays, and the squares of
+            // film grain take more of their texture instead.
+            if (g_ps2WideScale < 1.0f && g_ps2Scene.load(std::memory_order_relaxed) && v[1].z >= 16777214.0 && s.prim.abe && !(s.prim.tme && !s.prim.fst))
+            {
+                const float left = float(c.scissor.x0), right = float(c.scissor.x1 + 1), middle = (left + right) * 0.5f;
+                if (s.prim.tme && s.textureWidth == 128 && s.textureHeight == 128 && x1 - x0 == 64.0f && u1 - u0 == 64.0f)
+                {
+                    const float taken = std::min(64.0f / g_ps2WideScale, 128.0f);
+                    u0 *= (128.0f - taken) / 64.0f, u1 = u0 + taken;
+                }
+                else if (s.prim.tme ? s.textureWidth >= 256 : x0 > left || x1 < right)
+                    x0 = middle + (x0 - middle) * g_ps2WideScale, x1 = middle + (x1 - middle) * g_ps2WideScale;
+            }
             Vertex o = make(v[1], v[1], x0, y0);
             if (!s.prim.fst)
                 o.q = 1.0f;
@@ -1171,6 +1186,11 @@ private:
         // Points and lines: one PS2 pixel thick.
         const GSVertex &a = v[0], &b = v[batch.vertexCount - 1u];
         float ax = float(int(a.x) - ox) + 0.5f, ay = float(int(a.y) - oy) + 0.5f, bx = float(int(b.x) - ox) + 0.5f, by = float(int(b.y) - oy) + 0.5f;
+        if (g_ps2WideScale < 1.0f && g_ps2Scene.load(std::memory_order_relaxed) && b.z >= 16777214.0 && !s.prim.tme) // as for texts, above
+        {
+            const float middle = float(c.scissor.x0 + c.scissor.x1 + 1) * 0.5f;
+            ax = middle + (ax - middle) * g_ps2WideScale, bx = middle + (bx - middle) * g_ps2WideScale;
+        }
         const bool flat = std::fabs(bx - ax) >= std::fabs(by - ay);
         const float nx = flat ? 0.0f : 0.5f, ny = flat ? 0.5f : 0.0f;
         if (flat)
