@@ -2641,8 +2641,9 @@ void PS2Runtime::run()
         {
             // Enough PS2 picture heights to fill the chosen resolution, a little more for very wide ones; PS2X_HD=0 draws with the processor.
             const char *hd = std::getenv("PS2X_HD");
+            const char *between = std::getenv("PS2X_BETWEEN"); // 0 or 1, instead of the launcher's
             const siren::Settings &set = siren::g_settings;
-            gsHdPrepare(hd ? std::atoi(hd) : std::max({2, (set.height + 447) / 448, (set.width + 799) / 800}) * (set.smooth ? 2 : 1));
+            gsHdPrepare(hd ? std::atoi(hd) : std::max({2, (set.height + 447) / 448, (set.width + 799) / 800}) * (set.smooth ? 2 : 1), between ? *between != '0' : set.sixty != 0);
             auto backend = std::make_unique<GSCpuBackend>();
             backend->SetAsync(true);
             backend->SetDisplayRegisters(&m_memory.gs());

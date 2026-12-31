@@ -126,6 +126,7 @@ namespace
 
     void *g_hdWindow = nullptr;
     int g_hdScale = 0;
+    bool g_hdBetween = false;
 
     // Pictures handed to the window's thread.
     std::mutex g_hdFrameMutex;
@@ -134,8 +135,10 @@ namespace
         GSHdFrame frame;
         void *fence = nullptr;
     };
-    std::array<HdPicture, 4> g_hdPictures;
+    std::array<HdPicture, 12> g_hdPictures;
     int g_hdLatest = -1, g_hdShown = -1, g_hdBefore = -1;
+    using HdClock = std::chrono::steady_clock;
+    std::deque<std::pair<int, HdClock::time_point>> g_hdNext; // pictures to come, and when
 
     const char *kHdVertex = R"(#version 330 core
 layout(location=0) in vec4 pos;   // x, y (PS2 pixels), depth 0..1, fog 0..255
@@ -252,8 +255,9 @@ void main(){ int m=int(r[2].x); vec4 v=m==4?vec4(r[2].y):texture(tex,uv); gl_Fra
     bool hdWorks(); // at the end of this file
 }
 
-bool gsHdPrepare(int scale)
+bool gsHdPrepare(int scale, bool between)
 {
+    g_hdBetween = between;
     if (scale <= 0 || g_hdWindow)
         return g_hdWindow != nullptr;
     void *const current = glfwGetCurrentContext();
@@ -294,6 +298,26 @@ void gsHdDisable()
 GSHdFrame gsHdAcquireFrame()
 {
     std::lock_guard<std::mutex> lock(g_hdFrameMutex);
+    const auto now = HdClock::now();
+    static HdClock::time_point before = now;
+    // A screen of about 60 Hz takes one each time: right at the edge, it would miss one and show another twice.
+    const auto early = std::chrono::milliseconds(now - before > std::chrono::milliseconds(12) ? 6 : 0);
+    before = now;
+    bool taken = false;
+    while (!g_hdNext.empty() && g_hdNext.front().second <= now + (taken ? std::chrono::milliseconds(0) : early))
+        g_hdLatest = g_hdNext.front().first, g_hdNext.pop_front(), taken = true;
+    if (static const bool stats = std::getenv("PS2X_HD_STATS") != nullptr; stats)
+    {
+        static HdClock::time_point since = now, last = now;
+        static int shown = 0, longest = 0;
+        if (g_hdLatest != g_hdShown)
+            ++shown, longest = std::max(longest, int(std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count())), last = now;
+        if (now - since >= std::chrono::seconds(1))
+        {
+            std::fprintf(stderr, "[shown] %.1f pictures a second, longest %d ms\n", shown / std::chrono::duration<double>(now - since).count(), longest);
+            since = now, shown = longest = 0;
+        }
+    }
     if (g_hdLatest < 0)
         return {};
     if (g_hdShown != g_hdLatest)
@@ -475,6 +499,7 @@ public:
     void present(const GSPresentationRequest &request)
     {
         flush();
+        catchUp();
         const GSPmodeState pmode = decodePmode(request.pmode);
         struct Circuit
         {
@@ -496,12 +521,31 @@ public:
                 w = std::max(w, circuits[i].w), h = std::max(h, circuits[i].h);
         }
         ++m_frame;
-        if (w != 0u)
+        const uint32_t shows = circuits[0].on ? circuits[0].frame.fbp : circuits[1].frame.fbp;
+        const auto flipped = HdClock::now();
+        const bool flip = shows != m_shownFbp[0];
+        if (flip)
+        {
+            m_shownFbp = {shows, m_shownFbp[0]};
+            m_ticks = request.vsyncTick - m_flipTick, m_flipTick = request.vsyncTick;
+            // How long a picture of the game really lasts: 40 ms, more where the game itself is slow.
+            const double lasted = std::chrono::duration<double>(flipped - m_flipped).count();
+            m_flipped = flipped;
+            if (lasted > 0.01 && lasted < 0.15)
+                m_lasts += (lasted - m_lasts) * 0.15;
+        }
+        const size_t steps = flip && m_ticks < 6u ? m_phases.size() : 0u;
+        // Already on its way, unless the game stopped changing pictures.
+        const bool made = m_between && steps == 0u && !m_phases.empty() && request.vsyncTick - m_flipTick < 4u;
+        for (size_t step = 0; w != 0u && !made && step < std::max<size_t>(steps, 1u); ++step)
         {
             int slot = 0;
             {
                 std::lock_guard<std::mutex> lock(g_hdFrameMutex);
-                while (slot == g_hdLatest || slot == g_hdShown || slot == g_hdBefore)
+                while (g_hdNext.size() > 6u)
+                    g_hdNext.pop_front();
+                while (slot == g_hdLatest || slot == g_hdShown || slot == g_hdBefore ||
+                       std::any_of(g_hdNext.begin(), g_hdNext.end(), [&](const auto &next) { return next.first == slot; }))
                     ++slot;
             }
             HdPicture &out = g_hdPictures[slot];
@@ -509,7 +553,7 @@ public:
             if (out.frame.width != pw || out.frame.height != ph)
             {
                 if (out.frame.texture)
-                    gl.DeleteTextures(1, &out.frame.texture);
+                    drop(out.frame.texture);
                 out.frame.texture = texture(kGlRgba8, pw, ph, true);
             }
             const float bg[4] = {float(request.bgcolor & 255u) / 255.0f, float((request.bgcolor >> 8) & 255u) / 255.0f, float((request.bgcolor >> 16) & 255u) / 255.0f, 1.0f};
@@ -538,7 +582,7 @@ public:
                 }
                 else
                     gl.Disable(kGlBlend);
-                quad(t.tex, {0, 0, float(k.w) / w, float(k.h) / h},
+                quad(steps ? t.mid[step] : t.tex, {0, 0, float(k.w) / w, float(k.h) / h},
                      {float(k.origin.x) / t.w, float(k.origin.y) / t.h, float(k.origin.x + k.w) / t.w, float(k.origin.y + k.h) / t.h}, 5, mixes ? (pmode.mmod ? pmode.alp / 255.0f : -1.0f) : 1.0f);
             }
             if (out.fence)
@@ -549,9 +593,19 @@ public:
             out.frame.height = ph;
             out.frame.displayWidth = int(w);
             out.frame.displayHeight = int(h);
-            out.frame.serial = m_frame;
+            out.frame.serial = ++m_serial;
             std::lock_guard<std::mutex> lock(g_hdFrameMutex);
-            g_hdLatest = slot;
+            if (steps)
+            {
+                // Evenly spaced; slowly brought back to the game's own clock.
+                const auto in = [](double seconds) { return std::chrono::duration_cast<HdClock::duration>(std::chrono::duration<double>(seconds)); };
+                const auto wanted = flipped + in(0.006 + m_phases[step] * m_lasts), even = m_due + in(m_step * m_lasts);
+                const double off = std::chrono::duration<double>(wanted - even).count();
+                m_due = std::fabs(off) < 0.012 ? even + in(off * 0.05) : wanted;
+                g_hdNext.emplace_back(slot, m_due);
+            }
+            else
+                g_hdLatest = slot, g_hdNext.clear();
         }
         // Forget textures not used for a while.
         if (m_frame % 64u == 0u)
@@ -593,7 +647,7 @@ private:
     // and the card is what it waits for, and only if it helps. PS2X_KEEP_SCALE=1 turns this off.
     void watchCard()
     {
-        if (!m_watch || (S <= 1 && !m_scaleBefore))
+        if (!m_watch || (S <= 1 && !m_scaleBefore && !m_between))
             return;
         void *&mark = m_marks[m_frame % m_marks.size()]; // the end of an earlier picture
         if (mark)
@@ -625,31 +679,51 @@ private:
                 m_watchRest = 30;
                 changeScale(m_scaleBefore);
                 m_scaleBefore = 0;
+                onlyReal();
                 return;
             }
             m_scaleBefore = 0;
         }
-        if (!slow || S <= 1)
+        if (!slow)
+            return;
+        if (S <= 2 && m_between)
+            return onlyReal();
+        if (S <= 1)
             return;
         std::fprintf(stderr, "[hd] the graphics card is too slow for scale %d: %.1f ms a picture\n", S, picture);
         m_scaleBefore = S;
         m_pictureBefore = picture;
-        changeScale(S - 1);
+        changeScale(std::clamp(int(S * std::sqrt(21.0 / picture)), (S + 1) / 2, S - 1)); // far too slow: several steps at once
+    }
+
+    // The game's own speed comes before the pictures between.
+    void onlyReal()
+    {
+        if (!m_between)
+            return;
+        std::fprintf(stderr, "[hd] no more pictures between: too much for this card\n");
+        catchUp();
+        m_phases.clear();
+        m_between = false;
     }
 
     // Local memory takes over for a moment, then the targets are made again at the new size.
     void changeScale(int scale)
     {
+        catchUp();
         readAll();
         for (auto &t : m_targets)
-            gl.DeleteTextures(1, &t->tex);
+            for (unsigned tex : {t->tex, t->mid[0], t->mid[1], t->mid[2], t->mid[3]})
+                if (tex)
+                    gl.DeleteTextures(1, &tex);
         m_targets.clear();
         for (auto &f : m_fbos)
             gl.DeleteFramebuffers(1, &f.second);
         m_fbos.clear();
-        if (m_copy)
-            gl.DeleteTextures(1, &m_copy);
-        m_copy = 0, m_copyW = m_copyH = 0;
+        for (unsigned copy : {m_copy, m_copyMid[0], m_copyMid[1], m_copyMid[2], m_copyMid[3]})
+            if (copy)
+                gl.DeleteTextures(1, &copy);
+        m_copy = 0, m_copyMid = {}, m_copyW = m_copyH = 0;
         S = scale;
         std::fprintf(stderr, "[hd] scale %d\n", S);
     }
@@ -674,6 +748,8 @@ private:
         uint32_t fbp = 0, fbw = 0, psm = 0;
         int w = 0, h = 0; // PS2 pixels
         unsigned tex = 0;
+        unsigned at(size_t i) const { return i ? mid[i - 1] : tex; }
+        std::array<unsigned, 4> mid{}; // the same surface at moments before, see between()
         Box over{1 << 30, 1 << 30, -1, -1}; // where additive drawing may have left values above 1
         std::array<uint64_t, kPages> ver{};
     };
@@ -722,6 +798,31 @@ private:
     std::vector<uint32_t> m_pixels;
     std::vector<float> m_floats;
     unsigned m_copy = 0, m_small[2]{};
+    std::array<unsigned, 4> m_copyMid{};
+    bool m_between = g_hdBetween;
+    std::array<uint32_t, 2> m_shownFbp{~0u, ~0u}; // the last two pictures shown, newest first
+    uint32_t m_drawnFbp = ~0u;
+    std::vector<Vertex> m_past, m_now, m_midVerts; // triangles of the picture before and of this one; this one's at each moment of m_phases
+    std::vector<std::function<void(size_t)>> m_later; // see each()
+    std::vector<float> m_phases; // moments to draw, from the picture before (0) to this one (1)
+    float m_nextPhase = 5.0f / 12.0f, m_step = 5.0f / 12.0f;
+    uint64_t m_flipTick = 0, m_ticks = 0; // when the game last changed pictures, and how long the one before stayed
+    HdClock::time_point m_due{}, m_flipped{};
+    double m_lasts = 0.04;
+    uint64_t m_serial = 0;
+    std::vector<uint64_t> m_pastHash, m_nowHash;
+    std::vector<int> m_pastHead, m_pastNext;
+    std::array<unsigned, 3> m_followed{};
+    std::vector<size_t> m_lost;
+    struct Place // a point of this picture, and where it was in the one before
+    {
+        float x, y, z;
+        uint32_t picture = 0;
+        float dx, dy, dz, ratio; // to where it was before; its 1/w then, over now
+    };
+    std::vector<Place> m_places;
+    uint32_t m_picture = 0, m_placed = 0;
+    size_t m_follow = 0; // where the next triangle should be in m_past
     int m_copyW = 0, m_copyH = 0;
     const char *m_why = "";
     uint32_t m_whyBase = 0, m_whyPsm = 0, m_whyRow = 0;
@@ -788,18 +889,32 @@ private:
     void bindFbo(unsigned color, unsigned depth)
     {
         unsigned &f = m_fbos[uint64_t(color) << 32 | depth];
-        if (!f)
+        if (f)
         {
-            gl.GenFramebuffers(1, &f);
             gl.BindFramebuffer(kGlFramebuffer, f);
+            return;
         }
-        else
-            gl.BindFramebuffer(kGlFramebuffer, f);
-        // Attached every time: texture names can be reused after a delete.
+        gl.GenFramebuffers(1, &f);
+        gl.BindFramebuffer(kGlFramebuffer, f);
         gl.FramebufferTexture2D(kGlFramebuffer, kGlColor0, kGlTexture2D, color, 0);
         gl.FramebufferTexture2D(kGlFramebuffer, kGlDepth0, kGlTexture2D, depth, 0);
         const unsigned draw = color ? kGlColor0 : 0u; // some drivers refuse a depth-only surface otherwise
         gl.DrawBuffers(1, &draw);
+    }
+
+    // A surface drawn on goes away: its name can come back for another one.
+    void drop(unsigned &tex)
+    {
+        for (auto it = m_fbos.begin(); it != m_fbos.end();)
+            if (unsigned(it->first >> 32) == tex || unsigned(it->first) == tex)
+            {
+                gl.DeleteFramebuffers(1, &it->second);
+                it = m_fbos.erase(it);
+            }
+            else
+                ++it;
+        gl.DeleteTextures(1, &tex);
+        tex = 0;
     }
 
     // dst and src are fractions of the whole surface, top row first.
@@ -870,6 +985,8 @@ private:
         t->w = int(fbw) * 64;
         t->h = h;
         t->tex = texture(depth ? kGlDepth32f : kGlRgba16f, t->w * S, t->h * S, !depth);
+        for (size_t i = 0; i < m_phases.size(); ++i)
+            t->mid[i] = texture(depth ? kGlDepth32f : kGlRgba16f, t->w * S, t->h * S, !depth);
         bindFbo(depth ? 0 : t->tex, depth ? t->tex : 0);
         std::fprintf(stderr, "[hd] target %s %x/%u/%u, %d x %d, state %x\n", depth ? "depth" : "colour", fbp, fbw, psm, t->w * S, t->h * S, gl.CheckFramebufferStatus(kGlFramebuffer));
         m_targets.push_back(std::move(t));
@@ -1011,21 +1128,24 @@ private:
                            }
                            pages.push_back(b);
                            load = {std::min(load.x0, b.x0), std::min(load.y0, b.y0), std::max(load.x1, b.x1), std::max(load.y1, b.y1)}; });
-        bindFbo(t.depth ? 0 : t.tex, t.depth ? t.tex : 0);
-        gl.ColorMask(1, 1, 1, 1);
-        gl.DepthMask(1);
-        for (size_t i = 0; i < fills.size(); ++i)
-        {
-            Fill f = fills[i];
-            while (i + 1 < fills.size() && fills[i + 1].value == f.value && fills[i + 1].b.x0 == f.b.x0 && fills[i + 1].b.x1 == f.b.x1 && fills[i + 1].b.y0 == f.b.y1 + 1)
-                f.b.y1 = fills[++i].b.y1;
-            gl.Scissor(f.b.x0 * S, f.b.y0 * S, (f.b.x1 - f.b.x0 + 1) * S, (f.b.y1 - f.b.y0 + 1) * S);
-            const uint32_t v = f.value;
-            const float value[4] = {t.depth ? float(v) / depthScale(t.psm) : float(v & 255u) / 255.0f, float((v >> 8) & 255u) / 255.0f, float((v >> 16) & 255u) / 255.0f,
-                                    is24(t.psm) ? 1.0f : float(v >> 24) / 128.0f};
-            gl.ClearBufferfv(t.depth ? kGlDepth : kGlColor, 0, value);
-            ++n.fills;
-        }
+        n.fills += unsigned(fills.size());
+        if (!fills.empty())
+            each([this, &t, fills](size_t at)
+                 {
+                     bindFbo(t.depth ? 0 : t.at(at), t.depth ? t.at(at) : 0);
+                     gl.ColorMask(1, 1, 1, 1);
+                     gl.DepthMask(1);
+                     for (size_t i = 0; i < fills.size(); ++i)
+                     {
+                         Fill f = fills[i];
+                         while (i + 1 < fills.size() && fills[i + 1].value == f.value && fills[i + 1].b.x0 == f.b.x0 && fills[i + 1].b.x1 == f.b.x1 && fills[i + 1].b.y0 == f.b.y1 + 1)
+                             f.b.y1 = fills[++i].b.y1;
+                         gl.Scissor(f.b.x0 * S, f.b.y0 * S, (f.b.x1 - f.b.x0 + 1) * S, (f.b.y1 - f.b.y0 + 1) * S);
+                         const uint32_t v = f.value;
+                         const float value[4] = {t.depth ? float(v) / depthScale(t.psm) : float(v & 255u) / 255.0f, float((v >> 8) & 255u) / 255.0f, float((v >> 16) & 255u) / 255.0f,
+                                                 is24(t.psm) ? 1.0f : float(v >> 24) / 128.0f};
+                         gl.ClearBufferfv(t.depth ? kGlDepth : kGlColor, 0, value);
+                     } });
         if (pages.empty())
             return;
         ++n.loads;
@@ -1047,6 +1167,9 @@ private:
                     else
                         m_pixels[at] = sixteen ? Rgba5551ToRgba8888(static_cast<u16>(v)) : is24(t.psm) ? (v | 0x80000000u) : v;
                 }
+        catchUp();
+        gl.ColorMask(1, 1, 1, 1);
+        gl.DepthMask(1);
         unsigned temp = texture(t.depth ? kGlRgba32f : kGlRgba8, w, h, !t.depth);
         gl.TexSubImage2D(kGlTexture2D, 0, 0, 0, w, h, kGlRgba, t.depth ? kGlFloat : kGlByte, t.depth ? static_cast<const void *>(m_floats.data()) : m_pixels.data());
         gl.Disable(kGlBlend);
@@ -1058,12 +1181,16 @@ private:
         }
         else
             gl.Disable(kGlDepthTest);
+        for (unsigned surface : {t.tex, t.mid[0], t.mid[1], t.mid[2], t.mid[3]})
         for (const Box &b : pages)
         {
+            if (!surface)
+                break;
+            bindFbo(t.depth ? 0 : surface, t.depth ? surface : 0);
             gl.Scissor(b.x0 * S, b.y0 * S, (b.x1 - b.x0 + 1) * S, (b.y1 - b.y0 + 1) * S);
             quad(temp, {float(load.x0) / t.w, float(load.y0) / t.h, float(load.x1 + 1) / t.w, float(load.y1 + 1) / t.h}, {0, 0, 1, 1}, t.depth ? 2 : 0);
         }
-        gl.DeleteTextures(1, &temp);
+        drop(temp);
     }
 
     void append(const GSPrimitiveBatch &batch)
@@ -1346,18 +1473,25 @@ private:
                         ensure(t, {0, 0, int(w) - 1, int(h) - 1});
                         if (m_copyW != t.w || m_copyH != t.h)
                         {
-                            if (m_copy)
-                                gl.DeleteTextures(1, &m_copy);
+                            catchUp();
+                            for (unsigned copy : {m_copy, m_copyMid[0], m_copyMid[1], m_copyMid[2], m_copyMid[3]})
+                                if (copy)
+                                    drop(copy);
                             m_copy = texture(kGlRgba16f, (m_copyW = t.w) * S, (m_copyH = t.h) * S, true);
+                            for (unsigned &copy : m_copyMid)
+                                copy = m_between ? texture(kGlRgba16f, t.w * S, t.h * S, true) : 0u;
                         }
                         const int cw = std::min<int>(w, t.w) * S, ch = std::min<int>(h, t.h) * S;
-                        bindFbo(m_copy, 0);
-                        const unsigned into = m_fbos[uint64_t(m_copy) << 32];
-                        bindFbo(t.tex, 0);
-                        gl.BindFramebuffer(0x8CA9, into); // draw side
-                        gl.Disable(kGlScissorTest);
-                        gl.BlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, 0x4000, 0x2600);
-                        gl.Enable(kGlScissorTest);
+                        each([this, &t, cw, ch](size_t i)
+                             {
+                                 const unsigned copy = i ? m_copyMid[i - 1] : m_copy;
+                                 bindFbo(copy, 0);
+                                 const unsigned into = m_fbos[uint64_t(copy) << 32];
+                                 bindFbo(t.at(i), 0);
+                                 gl.BindFramebuffer(0x8CA9, into); // draw side
+                                 gl.Disable(kGlScissorTest);
+                                 gl.BlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, 0x4000, 0x2600);
+                                 gl.Enable(kGlScissorTest); });
                         scaled = true;
                         n.odd |= 1u;
                         return m_copy;
@@ -1482,10 +1616,194 @@ private:
         return true;
     }
 
+    static float across(const Vertex &v, bool fst) { return fst || !(v.q > 0.0f) ? v.s : v.s / v.q; }
+    static float down(const Vertex &v, bool fst) { return fst || !(v.q > 0.0f) ? v.t : v.t / v.q; }
+
+    // The game makes 25 pictures a second. The same drawing goes to two or more other sets of surfaces, with every
+    // triangle part of the way from where it was in the picture before: 60 evenly spaced moments a second. A triangle is known by its place in the
+    // drawing order and the part of the texture it shows.
+    void between(const GSDrawState &s, uint32_t fbp)
+    {
+        if ((fbp == m_shownFbp[0] || fbp == m_shownFbp[1]) && fbp != m_drawnFbp) // the next picture starts
+        {
+            m_drawnFbp = fbp;
+            m_past.swap(m_now), m_pastHash.swap(m_nowHash);
+            m_now.clear(), m_nowHash.clear();
+            m_follow = 0;
+            ++m_picture;
+            m_placed = 0;
+            m_pastHead.assign(1u << 14, -1);
+            m_pastNext.resize(m_pastHash.size());
+            for (int i = int(m_pastHash.size()) - 1; i >= 0; --i)
+                m_pastNext[i] = std::exchange(m_pastHead[m_pastHash[i] & 0x3FFFu], i);
+            static const bool stats = std::getenv("PS2X_HD_STATS") != nullptr;
+            if (stats && m_frame % 50u < 2u)
+                std::fprintf(stderr, "[between] %zu triangles, %u followed, %u joined, %u not\n", m_pastHash.size(), m_followed[0], m_followed[1], m_followed[2]);
+            m_followed = {};
+            plan();
+        }
+        m_midVerts.clear();
+        for (size_t i = 0; i < m_phases.size(); ++i)
+            m_midVerts.insert(m_midVerts.end(), m_verts.begin(), m_verts.end());
+        if (s.prim.type != GS_PRIM_TRIANGLE && s.prim.type != GS_PRIM_TRISTRIP && s.prim.type != GS_PRIM_TRIFAN)
+            return;
+        const bool fst = s.prim.fst || !s.prim.tme;
+        const uint64_t kind = uint64_t(s.prim.tme) | uint64_t(s.prim.fst) << 1 | uint64_t(s.prim.abe) << 2 | uint64_t(s.textureWidth) << 8 | uint64_t(s.textureHeight) << 24;
+        m_lost.clear();
+        const auto same = [&](const Vertex *a, const Vertex *b)
+        {
+            for (int k = 0; k < 3 && s.prim.tme; ++k)
+                if (std::fabs(across(a[k], fst) - across(b[k], fst)) > 0.002f || std::fabs(down(a[k], fst) - down(b[k], fst)) > 0.002f)
+                    return false;
+            return true;
+        };
+        for (size_t at = 0; at + 2 < m_verts.size(); at += 3)
+        {
+            const Vertex *v = &m_verts[at];
+            uint64_t hash = mix(kind, 1u);
+            for (int k = 0; k < 3 && s.prim.tme; ++k)
+                hash = mix(hash, uint64_t(uint32_t(int(std::lround(across(v[k], fst) * 256.0f)))) << 32 | uint32_t(int(std::lround(down(v[k], fst) * 256.0f))));
+            m_now.insert(m_now.end(), v, v + 3);
+            m_nowHash.push_back(hash);
+            int found = -1;
+            if (m_follow < m_pastHash.size() && (m_pastHash[m_follow] == hash || (s.prim.tme && same(v, &m_past[m_follow * 3]))))
+                found = int(m_follow);
+            else if (!m_pastHash.empty())
+            {
+                int tries = 0;
+                for (int i = m_pastHead[hash & 0x3FFFu]; i >= 0 && tries < 256; i = m_pastNext[i], ++tries)
+                    if (m_pastHash[i] == hash && (found < 0 || std::abs(i - int(m_follow)) < std::abs(found - int(m_follow))))
+                        found = i;
+            }
+            bool good = found >= 0;
+            Place mid[3];
+            for (int k = 0; k < 3 && good; ++k)
+            {
+                const Vertex &a = m_past[size_t(found) * 3 + k], &b = v[k];
+                good = std::fabs(a.x - b.x) < 96.0f && std::fabs(a.y - b.y) < 96.0f;
+                const float ratio = !fst && a.q > 0.0f && b.q > 0.0f ? a.q / b.q : 1.0f;
+                good &= ratio > 0.43f && ratio < 2.33f;
+                mid[k] = {b.x, b.y, b.z, m_picture, a.x - b.x, a.y - b.y, a.z - b.z, ratio};
+            }
+            if (found >= 0)
+                m_follow = size_t(found) + 1;
+            else
+                ++m_follow;
+            if (good)
+            {
+                for (int k = 0; k < 3; ++k)
+                    move(at + k, fst, &mid[k]);
+                ++m_followed[0];
+            }
+            else
+                m_lost.push_back(at);
+        }
+        // A new triangle touching known ones moves with them, or a crack would open.
+        for (size_t at : m_lost)
+        {
+            bool joined = false;
+            for (size_t k = at; k < at + 3; ++k)
+                joined |= move(k, fst, nullptr);
+            ++m_followed[joined ? 1 : 2];
+        }
+    }
+
+    // The moments of the picture starting now.
+    void plan()
+    {
+        catchUp();
+        const size_t had = m_phases.size();
+        m_phases.clear();
+        if (m_ticks < 2u || m_ticks > 5u) // 50 a second already, or nothing moving
+        {
+            m_nextPhase = m_step;
+            return;
+        }
+        m_step = std::fabs(m_lasts - 0.04) < 0.0015 ? 5.0f / 12.0f : float(std::clamp(1.0 / 60.0 / m_lasts, 0.25, 0.5));
+        for (; m_nextPhase < 1.001f && m_phases.size() < 4u; m_nextPhase += m_step)
+            m_phases.push_back(std::min(m_nextPhase, 1.0f));
+        m_nextPhase = std::clamp(m_nextPhase - 1.0f, 0.01f, m_step);
+        for (size_t i = had; i < m_phases.size(); ++i) // not drawn for the picture before
+            for (auto &t : m_targets)
+            {
+                if (!t->mid[i])
+                    t->mid[i] = texture(t->depth ? kGlDepth32f : kGlRgba16f, t->w * S, t->h * S, !t->depth);
+                const auto bind = [&](unsigned tex) { bindFbo(t->depth ? 0 : tex, t->depth ? tex : 0); };
+                bind(t->mid[i]);
+                const unsigned into = m_fbos[t->depth ? uint64_t(t->mid[i]) : uint64_t(t->mid[i]) << 32];
+                bind(t->tex);
+                gl.BindFramebuffer(0x8CA9, into); // draw side
+                gl.Disable(kGlScissorTest);
+                gl.ColorMask(1, 1, 1, 1);
+                gl.DepthMask(1);
+                gl.BlitFramebuffer(0, 0, t->w * S, t->h * S, 0, 0, t->w * S, t->h * S, t->depth ? 0x100 : 0x4000, 0x2600);
+                gl.Enable(kGlScissorTest);
+            }
+    }
+
+    // The game draws a surface several times over, light after colour, and keeps what is at the same depth: a point
+    // goes to one place only, the first found for it.
+    bool move(size_t at, bool fst, const Place *to)
+    {
+        const Vertex &v = m_verts[at];
+        if (m_places.empty())
+            m_places.resize(1u << 17);
+        uint32_t bits[3];
+        std::memcpy(bits, &v, sizeof(bits));
+        size_t i = size_t(mix(mix(bits[0], bits[1]), bits[2])) & (m_places.size() - 1);
+        while (m_places[i].picture == m_picture && !(m_places[i].x == v.x && m_places[i].y == v.y && m_places[i].z == v.z))
+            i = (i + 1) & (m_places.size() - 1);
+        Place &place = m_places[i];
+        const bool known = place.picture == m_picture;
+        if (!known)
+        {
+            if (m_placed > m_places.size() / 2)
+                return false;
+            ++m_placed;
+            place = to ? *to : Place{v.x, v.y, v.z, m_picture, 0.0f, 0.0f, 0.0f, 1.0f};
+        }
+        for (size_t i = 0; i < m_phases.size(); ++i)
+        {
+            Vertex &o = m_midVerts[i * m_verts.size() + at];
+            const float f = m_phases[i], all = 1.0f - f + f * place.ratio, back = (1.0f - f) / all; // even in space, not on the screen
+            o.x += place.dx * back, o.y += place.dy * back, o.z += place.dz * back;
+            if (!fst)
+                o.q *= place.ratio / all, o.s *= place.ratio / all, o.t *= place.ratio / all;
+        }
+        return known;
+    }
+
+    // Does it on the real surfaces (0) now, and on those of each moment (1...) later, one moment after the other: going
+    // from one surface to another for each drawing took most of the card's time.
+    template <typename F>
+    void each(F &&work)
+    {
+        work(size_t(0));
+        if (!m_phases.empty())
+            m_later.emplace_back(std::forward<F>(work));
+    }
+
+    void catchUp()
+    {
+        for (size_t i = 1; i <= m_phases.size() && !m_later.empty(); ++i)
+            for (auto &work : m_later)
+                work(i);
+        m_later.clear();
+    }
+
     void drawBatch()
     {
         const GSDrawState &s = m_state;
         const auto &c = s.context;
+        if (m_between)
+        {
+            between(s, c.frame.fbp);
+            for (const Vertex &v : m_midVerts) // the part of the surface both take
+            {
+                m_box.x0 = std::min(m_box.x0, int(std::floor(std::max(v.x, -8192.0f)))), m_box.x1 = std::max(m_box.x1, int(std::ceil(std::min(v.x, 8192.0f))));
+                m_box.y0 = std::min(m_box.y0, int(std::floor(std::max(v.y, -8192.0f)))), m_box.y1 = std::max(m_box.y1, int(std::ceil(std::min(v.y, 8192.0f))));
+            }
+        }
         const Box area{std::max<int>(m_box.x0, c.scissor.x0), std::max<int>(m_box.y0, c.scissor.y0), std::min<int>(m_box.x1, c.scissor.x1), std::min<int>(m_box.y1, c.scissor.y1)};
         const uint32_t ztst = (c.test >> 17) & 3u;
         if (area.x0 > area.x1 || area.y0 > area.y1 || ztst == 0u)
@@ -1562,61 +1880,51 @@ private:
         {
             // The PS2 stops at white after each primitive; do the same before mixing with what is there. All of the
             // bright part at once, so that the next drawings find nothing left to do.
-            bindFbo(color.tex, 0);
-            gl.Viewport(0, 0, color.w * S, color.h * S);
-            gl.Scissor(bright.x0 * S, bright.y0 * S, (bright.x1 - bright.x0 + 1) * S, (bright.y1 - bright.y0 + 1) * S);
-            gl.ColorMask(1, 1, 1, 0);
-            gl.Disable(kGlDepthTest);
-            gl.Enable(kGlBlend);
-            gl.BlendFuncSeparate(kGlOne, kGlOne, kGlOne, kGlOne);
-            gl.BlendEquationSeparate(kGlMin, kGlMin);
-            quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 1.0f);
-            gl.BlendEquationSeparate(kGlMax, kGlMax);
-            quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 0.0f);
+            each([this, &color, box = bright](size_t i)
+                 {
+                     bindFbo(color.at(i), 0);
+                     gl.Viewport(0, 0, color.w * S, color.h * S);
+                     gl.Scissor(box.x0 * S, box.y0 * S, (box.x1 - box.x0 + 1) * S, (box.y1 - box.y0 + 1) * S);
+                     gl.ColorMask(1, 1, 1, 0);
+                     gl.Disable(kGlDepthTest);
+                     gl.Enable(kGlBlend);
+                     gl.BlendFuncSeparate(kGlOne, kGlOne, kGlOne, kGlOne);
+                     gl.BlendEquationSeparate(kGlMin, kGlMin);
+                     quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 1.0f);
+                     gl.BlendEquationSeparate(kGlMax, kGlMax);
+                     quad(0, {0, 0, 1, 1}, {0, 0, 1, 1}, 4, 0.0f); });
             bright = {1 << 30, 1 << 30, -1, -1};
             ++n.clamps;
         }
 
-        bindFbo(color.tex, depth ? depth->tex : 0u);
-        gl.Viewport(0, 0, color.w * S, color.h * S);
-        gl.Scissor(area.x0 * S, area.y0 * S, (area.x1 - area.x0 + 1) * S, (area.y1 - area.y0 + 1) * S);
-        if (s.prim.abe)
-        {
-            gl.Enable(kGlBlend);
-            gl.BlendEquationSeparate(kGlAdd, kGlAdd);
-            gl.BlendFuncSeparate(sf, df, kGlOne, kGlZero);
-        }
-        else
-            gl.Disable(kGlBlend);
-        if (depth)
-        {
-            gl.Enable(kGlDepthTest);
-            gl.DepthFunc(ztst == 1u ? kGlAlways : ztst == 2u ? kGlGequal : kGlGreater);
-        }
-        else
-            gl.Disable(kGlDepthTest);
-
         const GLsize bytes = GLsize(m_verts.size() * sizeof(Vertex));
+        if (m_offset + bytes * 5 > kBufferBytes)
+            catchUp();
         gl.BindVertexArray(m_vao);
         gl.BindBuffer(kGlArrayBuffer, m_vbo);
-        if (m_offset + bytes > kBufferBytes)
+        if (m_offset + bytes * 5 > kBufferBytes)
         {
             gl.BufferData(kGlArrayBuffer, kBufferBytes, nullptr, kGlStreamDraw);
             m_offset = 0;
         }
         gl.BufferSubData(kGlArrayBuffer, m_offset, bytes, m_verts.data());
-        gl.UseProgram(m_program);
-        gl.BindTexture(kGlTexture2D, tex); // also when there is none: the surface drawn on must never stay bound
+        if (!m_phases.empty())
+            gl.BufferSubData(kGlArrayBuffer, m_offset + bytes, bytes * GLsize(m_phases.size()), m_midVerts.data());
         const uint32_t mask = c.frame.fbmsk;
         const bool alphaWrites = (mask >> 24) != 0xFFu && !is24(c.frame.psm);
         const bool target24 = scaled && c.tex0.psm == GS_PSM_CT24;
         // The card's own filter reads past the edge of a target. A picture that repeats there has to start again at its
         // first texel: siren draws the clouds of its last sky this way.
         const bool wraps = scaled && s.prim.type == GS_PRIM_SPRITE && (m_uvMin < -1.0f || m_maxU > float(s.textureWidth) + 1.0f || m_maxV > float(s.textureHeight) + 1.0f);
+        struct Ready
+        {
+            std::array<float, 36> u;
+            bool colors[4], depth;
+        } ready[2];
         for (int i = 0; i < count; ++i)
         {
             const Pass &p = passes[i];
-            const float u[36] = {
+            ready[i].u = {
                 2.0f / color.w, 2.0f / color.h, 0, 0,
                 float(s.textureWidth), float(s.textureHeight), s.prim.fst ? 1.0f : 0.0f, s.linearFilter ? (wraps ? 2.0f : 1.0f) : 0.0f,
                 m_partU ? 1.0f : float(c.clamp & 3u), m_partV ? 1.0f : float((c.clamp >> 2) & 3u), float(c.tex0.tfx), c.tex0.tcc ? 1.0f : 0.0f,
@@ -1626,12 +1934,43 @@ private:
                 ks, kd, source, s.prim.abe && C == 2u ? float((c.alpha >> 32) & 255u) : -1.0f,
                 s.prim.tme ? 1.0f : 0.0f, scaled ? float(S) : 0.0f, float(s.texa.ta0), s.prim.abe && s.pabe ? 1.0f : 0.0f,
                 letters[0], letters[1], letters[2], letters[3]};
-            gl.Uniform4fv(m_uniform, 9, u);
-            gl.ColorMask(p.rgb && (mask & 0xFFu) != 0xFFu, p.rgb && (mask >> 8 & 0xFFu) != 0xFFu, p.rgb && (mask >> 16 & 0xFFu) != 0xFFu, p.alpha && alphaWrites);
-            gl.DepthMask(p.depth && writesDepth);
-            gl.DrawArrays(kGlTriangles, int(m_offset / GLsize(sizeof(Vertex))), int(m_verts.size()));
+            const bool colors[4] = {p.rgb && (mask & 0xFFu) != 0xFFu, p.rgb && (mask >> 8 & 0xFFu) != 0xFFu, p.rgb && (mask >> 16 & 0xFFu) != 0xFFu, p.alpha && alphaWrites};
+            std::copy(colors, colors + 4, ready[i].colors);
+            ready[i].depth = p.depth && writesDepth;
         }
-        m_offset += bytes;
+        const int first = int(m_offset / GLsize(sizeof(Vertex))), many = int(m_verts.size());
+        each([this, &color, depth, area, blends = bool(s.prim.abe), sf, df, ztst, tex, scaled, ready0 = ready[0], ready1 = ready[1], count, first, many](size_t at)
+             {
+                 bindFbo(color.at(at), depth ? depth->at(at) : 0u);
+                 gl.Viewport(0, 0, color.w * S, color.h * S);
+                 gl.Scissor(area.x0 * S, area.y0 * S, (area.x1 - area.x0 + 1) * S, (area.y1 - area.y0 + 1) * S);
+                 if (blends)
+                 {
+                     gl.Enable(kGlBlend);
+                     gl.BlendEquationSeparate(kGlAdd, kGlAdd);
+                     gl.BlendFuncSeparate(sf, df, kGlOne, kGlZero);
+                 }
+                 else
+                     gl.Disable(kGlBlend);
+                 if (depth)
+                 {
+                     gl.Enable(kGlDepthTest);
+                     gl.DepthFunc(ztst == 1u ? kGlAlways : ztst == 2u ? kGlGequal : kGlGreater);
+                 }
+                 else
+                     gl.Disable(kGlDepthTest);
+                 gl.BindVertexArray(m_vao);
+                 gl.UseProgram(m_program);
+                 gl.BindTexture(kGlTexture2D, scaled && at ? m_copyMid[at - 1] : tex); // also when there is none: the surface drawn on must never stay bound
+                 for (int i = 0; i < count; ++i)
+                 {
+                     const Ready &r = i ? ready1 : ready0;
+                     gl.Uniform4fv(m_uniform, 9, r.u.data());
+                     gl.ColorMask(r.colors[0], r.colors[1], r.colors[2], r.colors[3]);
+                     gl.DepthMask(r.depth);
+                     gl.DrawArrays(kGlTriangles, first + many * int(at), many);
+                 } });
+        m_offset += bytes * GLsize(1 + m_phases.size());
         ++n.draws;
         n.vertices += unsigned(m_verts.size());
         if (over)

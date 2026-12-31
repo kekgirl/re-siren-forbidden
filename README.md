@@ -92,6 +92,8 @@ would each need their own.
 - **Widescreen and ultra-wide, with a switch.** The view follows the shape of your screen, 16:9, 21:9, up to 32:9: the
   wider the screen, the more of the scene you see. Menus, maps, texts and films keep the shape they were drawn for. 4:3
   keeps the original view with black sides.
+- **60 pictures a second.** The game makes 25. The others are drawn in between, with everything part of the way from one
+  place to the next, so the game, its animations and its sound keep their own speed. It can be turned off.
 - **Launcher.** Graphics, disc and controls, before the game starts. It works with the mouse, the keyboard or a
   controller, and stays in a window. Every picture setting is on its [Graphics](#graphics-settings) page.
 - **Fullscreen without a border.** F11 switches it while playing.
@@ -110,6 +112,7 @@ would each need their own.
 | Display | Fullscreen, window | Fullscreen has no border |
 | Resolution | 1280x720 to 3840x2160, ultra-wide up to 5120x1440 and the size of your screen | The size of the picture |
 | Picture | Fit the screen (up to 32:9), wide 16:9, original 4:3 | Wide shows more of the scene |
+| Frame rate | 60, original | 60 pictures a second in the scenes, or the 25 of the PS2. 60 asks more of the graphics card |
 | VSync | On, off | On, the picture does not tear. Off, the game answers a little faster |
 | Smooth edges | On, off | Draws twice as finely, then shrinks. Asks more of the graphics card |
 | Brightness | 50 % to 200 % | 100 % is the original |

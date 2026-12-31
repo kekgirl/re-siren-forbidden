@@ -18,7 +18,7 @@ namespace siren
     struct Settings
     {
         int width = 1920, height = 1080, fullscreen = 1, crt = 1, wide = 1, vsync = 1;
-        int smooth = 0, bright = 100, speed = 0;
+        int smooth = 0, bright = 100, speed = 0, sixty = 1;
         std::string disc; // UTF-8 path of the disc image
     };
 
@@ -56,7 +56,7 @@ namespace siren
     {
         Settings s;
         const std::pair<const char *, int Settings::*> flags[] = {{"fullscreen=", &Settings::fullscreen}, {"crt=", &Settings::crt},
-            {"wide=", &Settings::wide}, {"vsync=", &Settings::vsync}, {"smooth=", &Settings::smooth}, {"speed=", &Settings::speed}};
+            {"wide=", &Settings::wide}, {"vsync=", &Settings::vsync}, {"smooth=", &Settings::smooth}, {"speed=", &Settings::speed}, {"sixty=", &Settings::sixty}};
         const bool old = text.find("resolution=") == std::string::npos;
         for (size_t at = 0, line = 0; at < text.size(); ++line)
         {
@@ -91,7 +91,7 @@ namespace siren
         return "resolution=" + std::to_string(s.width) + "x" + std::to_string(s.height) + "\nfullscreen=" + std::to_string(s.fullscreen) +
                "\ncrt=" + std::to_string(s.crt) + "\nwide=" + std::to_string(s.wide) + "\nvsync=" + std::to_string(s.vsync) +
                "\nsmooth=" + std::to_string(s.smooth) + "\nbright=" + std::to_string(s.bright) +
-               "\nspeed=" + std::to_string(s.speed) + "\ndisc=" + s.disc + "\n";
+               "\nspeed=" + std::to_string(s.speed) + "\nsixty=" + std::to_string(s.sixty) + "\ndisc=" + s.disc + "\n";
     }
 
     inline void loadSettings(const std::string &dir)
@@ -257,18 +257,19 @@ namespace siren
         const char *names[] = {"Play", "Graphics", "Disc", "Controls", "Quit"};
         auto stationX = [](float s) { return 130 + s * 210; };
 
-        // The graphics page: two columns of five rows.
-        enum Row { Display, Resolution, Shape, VSync, Smooth, Bright, Crt, Speed, Defaults, Back, Rows };
-        const char *rowNames[] = {"Display", "Resolution", "Picture", "VSync", "Smooth edges",
+        // The graphics page: two columns of up to six rows.
+        enum Row { Display, Resolution, Shape, Rate, VSync, Smooth, Bright, Crt, Speed, Defaults, Back, Rows };
+        const char *rowNames[] = {"Display", "Resolution", "Picture", "Frame rate", "VSync", "Smooth edges",
                                   "Brightness", "CRT look", "Show speed", "Default settings", "Back"};
-        auto rowX = [](int i) { return i < 5 ? 110.0f : 590.0f; };
-        auto rowY = [](int i) { return 60 + (i % 5) * 45.0f; };
+        auto rowX = [](int i) { return i < 6 ? 110.0f : 590.0f; };
+        auto rowY = [](int i) { return 56 + (i % 6) * 40.0f; };
         auto rowValue = [&](int i) -> std::string {
             switch (i)
             {
             case Display: return set.fullscreen ? "Fullscreen" : "Window";
             case Resolution: return std::to_string(set.width) + " x " + std::to_string(set.height);
             case Shape: return set.wide == FitScreen ? "Fit the screen" : set.wide ? "Wide 16:9" : "Original 4:3";
+            case Rate: return set.sixty ? "60" : "Original";
             case VSync: return set.vsync ? "On" : "Off";
             case Bright: return std::to_string(set.bright) + " %";
             case Crt: return set.crt ? "On" : "Off";
@@ -284,6 +285,7 @@ namespace siren
             case Resolution: return "The size of the picture, in fullscreen as in a window";
             case Shape: return set.wide == FitScreen ? "Any shape up to 32:9: the wider the screen, the more you see. Films stay 4:3" :
                                set.wide ? "Shows more of the scene than 4:3. Films stay 4:3" : "As on the PS2, with black sides on a wide screen";
+            case Rate: return set.sixty ? "60 pictures a second, at the game's own speed. Asks more of the graphics card" : "25 pictures a second, as on the PS2";
             case VSync: return set.vsync ? "Waits for the screen: no torn picture" : "Answers a little faster, but the picture can tear";
             case Bright: return "The game is meant to be dark. 100 % is the original";
             case Crt: return "Scanlines and dark edges, here and in the game. F2 switches it while playing";
@@ -302,6 +304,7 @@ namespace siren
                 std::tie(set.width, set.height) = modes[mode];
                 break;
             case Shape: set.wide = (set.wide + by + Shapes) % Shapes; break;
+            case Rate: set.sixty = !set.sixty; break;
             case VSync: set.vsync = !set.vsync; break;
             case Bright: set.bright = std::clamp(set.bright / 10 * 10 + 10 * by, 50, 200); break;
             case Crt: set.crt = !set.crt; break;
