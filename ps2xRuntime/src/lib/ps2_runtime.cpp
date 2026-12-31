@@ -1,4 +1,5 @@
 #include "../../../assets/icon_png.h"
+#include "siren_graphics.h"
 #include "siren_report.h"
 #include <functional>
 #if !defined(_WIN32)
@@ -885,6 +886,8 @@ bool PS2Runtime::initialize(const char *title)
 #else
         const bool filmTest = std::getenv("SIREN_FILM") != nullptr; // see siren_film_end.inl: hidden and silent
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (filmTest ? FLAG_WINDOW_HIDDEN : 0));
+        if (!siren::graphicsReady())
+            std::_Exit(1);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         Image icon = LoadImageFromMemory(".png", kIconPng, sizeof(kIconPng));
         SetWindowIcon(icon); // does nothing on macOS

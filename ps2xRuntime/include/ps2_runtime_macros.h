@@ -834,8 +834,8 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
 
 // Packed Interleave (PINT)
-#define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
-#define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+#define PS2_PINTH(a, b) _mm_unpacklo_epi16((__m128i)(b), _mm_srli_si128((__m128i)(a), 8))
+#define PS2_PINTEH(a, b) _mm_or_si128(_mm_and_si128((__m128i)(b), _mm_set1_epi32(0xFFFF)), _mm_slli_epi32((__m128i)(a), 16))
 
 // Packed Multiply-Add (PMADD)
 #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
@@ -959,6 +959,46 @@ inline void ps2_pmthl_lw(Ctx *ctx, __m128i value)
     ctx->hi = (ctx->hi & 0xFFFFFFFF00000000ull) | words[1];
     ctx->lo1 = (ctx->lo1 & 0xFFFFFFFF00000000ull) | words[2];
     ctx->hi1 = (ctx->hi1 & 0xFFFFFFFF00000000ull) | words[3];
+}
+
+// Halfword multiplies: eight products go to LO (0 1 4 5) and HI (2 3 6 7), both 128 bits wide (lo1/hi1 on top), and rd
+// gets the even ones. The horizontal forms join each pair of products instead.
+enum class Ps2MulH
+{
+    Mult,   // PMULTH
+    Madd,   // PMADDH
+    Msub,   // PMSUBH
+    PairAdd, // PHMADH
+    PairSub  // PHMSBH
+};
+
+template <typename Ctx>
+inline __m128i ps2_pmulh(Ctx *ctx, __m128i rs, __m128i rt, Ps2MulH op)
+{
+    alignas(16) int16_t a[8], b[8];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(b), rt);
+    uint32_t product[8];
+    for (int i = 0; i < 8; ++i)
+        product[i] = static_cast<uint32_t>(int32_t{a[i]} * int32_t{b[i]});
+    if (op == Ps2MulH::PairAdd || op == Ps2MulH::PairSub)
+        for (int i = 0; i < 8; i += 2)
+            product[i] = op == Ps2MulH::PairAdd ? product[i + 1] + product[i] : product[i + 1] - product[i];
+    uint64_t *const targets[4] = {&ctx->lo, &ctx->hi, &ctx->lo1, &ctx->hi1};
+    uint32_t even[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        uint32_t low = product[i * 2], high = product[i * 2 + 1];
+        if (op == Ps2MulH::Madd || op == Ps2MulH::Msub)
+        {
+            const uint32_t oldLow = static_cast<uint32_t>(*targets[i]), oldHigh = static_cast<uint32_t>(*targets[i] >> 32);
+            low = op == Ps2MulH::Madd ? oldLow + low : oldLow - low;
+            high = op == Ps2MulH::Madd ? oldHigh + high : oldHigh - high;
+        }
+        *targets[i] = (static_cast<uint64_t>(high) << 32) | low;
+        even[i] = low;
+    }
+    return _mm_loadu_si128(reinterpret_cast<const __m128i *>(even));
 }
 
 #define PS2_PMFHL_LW(ctx) ps2_pmfhl(ctx, 0)

@@ -35,6 +35,15 @@ void registerSirenTableFunctions(PS2Runtime &runtime); // siren_table_functions.
 #endif
 
 
+#ifdef _WIN32
+// Laptops with two graphics cards: use the fast one.
+extern "C"
+{
+    __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
+    __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
+
 namespace
 {
 #if defined(__ANDROID__)

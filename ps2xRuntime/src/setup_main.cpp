@@ -6,6 +6,7 @@
 //   re-siren-forbidden.exe --prepare --game=<image>        builds without a window, for other launchers
 //
 // Everything goes in --data=<folder>, else %RECOMPLAUNCHER_DATA%, else "data" next to this program.
+#include "siren_graphics.h"
 #include "siren_launcher.h"
 #include <atomic>
 #include <fstream>
@@ -235,6 +236,8 @@ int main()
     siren::g_build.poll = [&] { return builder.poll(); };
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+    if (!siren::graphicsReady())
+        return 1;
     InitWindow(1100, 620, "Re-Siren Forbidden");
     SetTargetFPS(60);
     const bool go = siren::runLauncher(utf8(g_data), utf8(disc));

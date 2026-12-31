@@ -119,15 +119,19 @@ would each need their own.
 
 | System | Builds | Played |
 |---|---|---|
-| Windows 10 and 11, 64-bit | Yes | First three missions |
+| Windows 10 and 11, 64-bit | Yes | Every mission started and walked in, first three finished |
 | Linux, x86-64 | Yes, and the launcher starts (Ubuntu 24.04) | **Not yet** |
 | macOS | **Not supported yet**: never built on a Mac | No |
 
-The build badge covers everything except the game's own code, which cannot be on GitHub. The graphics card needs
-OpenGL 4.1. If the high-resolution renderer cannot start, the game is drawn by the processor instead, at the original
-resolution.
+The build badge covers everything except the game's own code, which cannot be on GitHub.
 
-Missions after the third have not been played, so expect surprises there. Known problems are in [BUGS.md](BUGS.md).
+The graphics card, from any maker, needs a driver with OpenGL 3.3. The game tries OpenGL 4.5, then 4.1, then 3.3, and
+checks that each one really draws. If none does, the processor draws the game at the original resolution. A card that is
+too slow for the chosen resolution gets fewer pixels while you play. Only an NVIDIA card has been tested for real, so
+reports from AMD and Intel owners are welcome.
+
+Every mission, film and in-game scene has been opened and looked at, but only the first three missions have been played
+from start to finish, so surprises are still possible later on. Known problems are in [BUGS.md](BUGS.md).
 
 ## Controls
 
@@ -137,8 +141,8 @@ Missions after the third have not been played, so expect surprises there. Known 
 | Left stick | W A S D | L2 / R2 | 1 / 3 |
 | Cross | X | L3 / R3 | Left / Right Ctrl |
 | Circle | C | Start | Enter |
-| Square | Z | Select | Right Shift |
-| Triangle | V | | |
+| Square | Z | Select (map) | Right Shift or Tab |
+| Triangle | V | Right stick | I J K L |
 
 | Key | While playing |
 |---|---|
@@ -202,6 +206,8 @@ These environment variables are for testing and reports. None is needed to play.
 | `PS2X_CRASH=read` | Crashes on purpose while a film plays, to test the reports. Also `abort`, `throw` and `stack` |
 | `PS2X_PERF_LOG=1` | Writes the speed of the game to the log |
 | `PS2X_GL41=1` | Uses the OpenGL 4.1 path, as on macOS, on any system |
+| `PS2X_GL33=1` | Uses the OpenGL 3.3 path, as on old cards |
+| `PS2X_KEEP_SCALE=1` | Keeps the chosen resolution even if the graphics card is too slow |
 
 ## Credits and licence
 

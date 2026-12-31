@@ -9,6 +9,7 @@
 extern "C"
 {
     void *glfwCreateWindow(int, int, const char *, void *, void *);
+    void glfwDestroyWindow(void *);
     void glfwWindowHint(int, int);
     void glfwDefaultWindowHints(void);
     void glfwMakeContextCurrent(void *);
@@ -45,6 +46,7 @@ namespace
     X(void, BlitFramebuffer, int, int, int, int, int, int, int, int, unsigned, unsigned)                               \
     X(void, GenFramebuffers, int, unsigned *)                                                                          \
     X(void, BindFramebuffer, unsigned, unsigned)                                                                       \
+    X(void, DeleteFramebuffers, int, const unsigned *)                                                                 \
     X(void, FramebufferTexture2D, unsigned, unsigned, unsigned, unsigned, int)                                         \
     X(void, ReadPixels, int, int, int, int, unsigned, unsigned, void *)                                                \
     X(void, PixelStorei, unsigned, int)                                                                                \
@@ -69,7 +71,10 @@ namespace
     X(int, GetUniformLocation, unsigned, const char *)                                                                 \
     X(void, Uniform1i, int, int)                                                                                       \
     X(void, Uniform4fv, int, int, const float *)                                                                       \
+    X(void, GetProgramiv, unsigned, unsigned, int *)                                                                   \
+    X(void, GetProgramInfoLog, unsigned, int, int *, char *)                                                           \
     X(void *, FenceSync, unsigned, unsigned)                                                                           \
+    X(unsigned, ClientWaitSync, void *, unsigned, uint64_t)                                                            \
     X(void, WaitSync, void *, unsigned, uint64_t)                                                                      \
     X(void, DeleteSync, void *)                                                                                        \
     X(void, DrawBuffers, int, const unsigned *)                                                                        \
@@ -82,14 +87,15 @@ namespace
 #define HD_DECLARE(ret, name, ...) ret(HD_API *name)(__VA_ARGS__) = nullptr;
         HD_GL(HD_DECLARE)
 #undef HD_DECLARE
-        bool load()
+        bool load(bool clip)
         {
             bool ok = true;
 #define HD_LOAD(ret, name, ...) ok &= (name = reinterpret_cast<decltype(name)>(glfwGetProcAddress("gl" #name))) != nullptr;
             HD_GL(HD_LOAD)
 #undef HD_LOAD
-            // OpenGL 4.5. Macs stop at 4.1: there the pixel shader writes the depth instead. PS2X_GL41=1 forces that way.
-            if (!std::getenv("PS2X_GL41"))
+            // OpenGL 4.5. Macs stop at 4.1 and older cards at 3.3: there the pixel shader writes the depth instead.
+            ClipControl = nullptr;
+            if (clip)
                 ClipControl = reinterpret_cast<decltype(ClipControl)>(glfwGetProcAddress("glClipControl"));
             DebugMessageCallback = reinterpret_cast<decltype(DebugMessageCallback)>(glfwGetProcAddress("glDebugMessageCallback"));
             return ok;
@@ -149,7 +155,7 @@ void main(){ gl_Position=vec4(pos.xy*u[0].xy-1.0,DEPTH,1.0); c=col; t=stq; f=pos
 #endif
 }
 )";
-    // u[0] 2/target size | u[1] texture size, texel mode, filter | u[2] wrap modes, tfx, tcc | u[3] region limits
+    // u[0] 2/target size | u[1] texture size, texel mode, filter (2: one sample per PS2 texel) | u[2] wrap modes, tfx, tcc | u[3] region limits
     // u[4] fog colour, fog on | u[5] alpha test, reference, invert, force alpha bit | u[6] source factor constants, dest factor constants, factor source, fix
     // u[7] textured, palette scale of target textures, 16-bit alpha, pabe
     // u[8] letters: highest palette alpha (0 = not letters), colour
@@ -196,7 +202,7 @@ void main(){
     if(u[1].z>0.5) uv=t.xy; else { float q=abs(t.z)>1.0e-8?t.z:1.0; uv=t.xy/q*u[1].xy; }
     uv=clamp(uv,lim.xy,lim.zw);
     vec4 x;
-    if(u[7].y>0.0&&u[1].w>0.5){ vec4 v=texture(tex,uv*u[7].y/vec2(textureSize(tex,0))); x=vec4(clamp(v.rgb,0.0,1.0)*255.0,u[5].w>1.5?u[7].z:v.a*128.0); }
+    if(u[7].y>0.0&&u[1].w>0.5&&u[1].w<1.5){ vec4 v=texture(tex,uv*u[7].y/vec2(textureSize(tex,0))); x=vec4(clamp(v.rgb,0.0,1.0)*255.0,u[5].w>1.5?u[7].z:v.a*128.0); }
     else if(u[8].x>0.0) x=letter(uv);
     else if(u[1].w>0.5){ vec2 p=uv-0.5; ivec2 i=ivec2(floor(p)); vec2 w=p-vec2(i);
       x=mix(mix(fetch(i.x,i.y),fetch(i.x+1,i.y),w.x),mix(fetch(i.x,i.y+1),fetch(i.x+1,i.y+1),w.x),w.y); }
@@ -241,6 +247,8 @@ void main(){ int m=int(r[2].x); vec4 v=m==4?vec4(r[2].y):texture(tex,uv); gl_Fra
   else if(m==5) o=vec4(clamp(v.rgb,0.0,1.0),r[2].y<0.0?clamp(v.a*256.0/255.0,0.0,1.0):r[2].y);
   else o=v; }
 )";
+
+    bool hdWorks(); // at the end of this file
 }
 
 bool gsHdPrepare(int scale)
@@ -252,24 +260,26 @@ bool gsHdPrepare(int scale)
         return false;
     glfwDefaultWindowHints();
     glfwWindowHint(0x00020004, 0);     // GLFW_VISIBLE
-    glfwWindowHint(0x00022002, 4);     // GLFW_CONTEXT_VERSION_MAJOR
-    glfwWindowHint(0x00022003, 5);     // GLFW_CONTEXT_VERSION_MINOR
     glfwWindowHint(0x00022008, 0x00032001); // core profile
     glfwWindowHint(0x00022007, std::getenv("PS2X_GL_DEBUG") != nullptr); // GLFW_CONTEXT_DEBUG
-    g_hdWindow = std::getenv("PS2X_GL41") ? nullptr : glfwCreateWindow(16, 16, "gs", nullptr, current);
-    if (!g_hdWindow)
+    // The best the driver offers that also draws right. PS2X_GL41=1 and PS2X_GL33=1 start lower.
+    const int first = std::getenv("PS2X_GL33") ? 2 : std::getenv("PS2X_GL41") ? 1 : 0;
+    for (int i = first; i < 3 && !g_hdWindow; ++i)
     {
-        glfwWindowHint(0x00022003, 1);
-        glfwWindowHint(0x00022006, 1); // GLFW_OPENGL_FORWARD_COMPAT, which macOS asks for
-        g_hdWindow = glfwCreateWindow(16, 16, "gs", nullptr, current);
+        const int version[3][2] = {{4, 5}, {4, 1}, {3, 3}};
+        glfwWindowHint(0x00022002, version[i][0]); // GLFW_CONTEXT_VERSION_MAJOR
+        glfwWindowHint(0x00022003, version[i][1]); // GLFW_CONTEXT_VERSION_MINOR
+        glfwWindowHint(0x00022006, i > 0);         // GLFW_OPENGL_FORWARD_COMPAT, which macOS asks for
+        void *const window = glfwCreateWindow(16, 16, "gs", nullptr, current);
+        if (!window)
+            continue;
+        glfwMakeContextCurrent(window);
+        if (gl.load(i == 0) && hdWorks())
+            g_hdWindow = window;
+        glfwMakeContextCurrent(current);
+        if (!g_hdWindow)
+            glfwDestroyWindow(window);
     }
-    if (g_hdWindow)
-    {
-        glfwMakeContextCurrent(g_hdWindow);
-        if (!gl.load())
-            g_hdWindow = nullptr;
-    }
-    glfwMakeContextCurrent(current);
     g_hdScale = std::min(scale, 8);
     std::fprintf(stderr, "[hd] %s, scale %d\n", g_hdWindow ? "drawing with the graphics card" : "not available, drawing with the processor", g_hdScale);
     return g_hdWindow != nullptr;
@@ -334,6 +344,37 @@ public:
         invalidateAll(vram);
     }
 
+    // Everything the game needs, tried once on this driver: both programs, and a drawing whose colour is read back.
+    static void check()
+    {
+        while (gl.GetError()) // left by others
+            ;
+        program(kHdVertex, kHdFragment);
+        const unsigned p = program(kHdQuad, kHdQuadFragment), color = texture(kGlRgba16f, 4, 4, true), depth = texture(kGlDepth32f, 4, 4, false);
+        unsigned fbo = 0, vao = 0;
+        gl.GenFramebuffers(1, &fbo);
+        gl.BindFramebuffer(kGlFramebuffer, fbo);
+        gl.FramebufferTexture2D(kGlFramebuffer, kGlColor0, kGlTexture2D, color, 0);
+        gl.FramebufferTexture2D(kGlFramebuffer, kGlDepth0, kGlTexture2D, depth, 0);
+        if (const unsigned state = gl.CheckFramebufferStatus(kGlFramebuffer); state != 0x8CD5)
+            throw std::runtime_error("HD surfaces refused, state " + std::to_string(state));
+        const float r[12] = {-1, -1, 1, 1, 0, 0, 1, 1, 4, 0.5f, 0, 0}; // a grey square everywhere
+        gl.GenVertexArrays(1, &vao);
+        gl.BindVertexArray(vao);
+        gl.Viewport(0, 0, 4, 4);
+        gl.UseProgram(p);
+        gl.Uniform4fv(gl.GetUniformLocation(p, "r"), 3, r);
+        gl.DrawArrays(kGlTriangles, 0, 6);
+        float pixel[4] = {};
+        gl.ReadPixels(3, 0, 1, 1, kGlRgba, kGlFloat, pixel);
+        const unsigned error = gl.GetError();
+        gl.DeleteFramebuffers(1, &fbo);
+        for (unsigned t : {color, depth})
+            gl.DeleteTextures(1, &t);
+        if (error || std::fabs(pixel[0] - 0.5f) > 0.01f)
+            throw std::runtime_error("HD drawing gives " + std::to_string(pixel[0]) + ", error " + std::to_string(error));
+    }
+
     // Local memory was replaced or reset behind our back.
     void invalidateAll(uint8_t *vram)
     {
@@ -368,7 +409,8 @@ public:
             m_state = s;
             m_box = {1 << 30, 1 << 30, -(1 << 30), -(1 << 30)};
             m_uvMin = 1e9f;
-            m_maxU = m_maxV = 0.0f;
+            m_maxU = m_maxV = m_usedU = m_usedV = 0.0f;
+            m_whole = false;
             if (indexed)
                 std::memcpy(m_clut.data(), clut, sizeof(m_clut));
         }
@@ -522,11 +564,18 @@ public:
                 }
                 else
                     ++it;
+        if (m_contents.size() + m_parts.size() > 65536u) // learned again when needed
+        {
+            m_contents.clear();
+            m_parts.clear();
+        }
         if (m_frame % 50u == 0u && m_errors < 20u)
             if (const unsigned error = gl.GetError())
             {
                 ++m_errors;
                 std::fprintf(stderr, "[hd] graphics card error %x, textures %.0f MB\n", error, m_textureBytes / 1048576.0);
+                if (error == 0x505 && S > 1) // out of memory
+                    changeScale(S - 1);
             }
         static const bool stats = std::getenv("PS2X_HD_STATS") != nullptr;
         if (stats && m_frame % 50u == 0u)
@@ -535,9 +584,75 @@ public:
                          n.draws, n.vertices, n.textures, n.textureMs, m_textures.size(), m_textureBytes / 1048576.0, n.readbacks, n.readMs, n.loads, n.fills, n.clamps, n.odd);
             n = {};
         }
+        watchCard();
     }
 
 private:
+    // A card too slow for the resolution gets fewer pixels instead of slowing the game down. Only while the game is late
+    // and the card is what it waits for, and only if it helps. PS2X_KEEP_SCALE=1 turns this off.
+    void watchCard()
+    {
+        if (!m_watch || (S <= 1 && !m_scaleBefore))
+            return;
+        void *&mark = m_marks[m_frame % m_marks.size()]; // the end of an earlier picture
+        if (mark)
+        {
+            m_behind += gl.ClientWaitSync(mark, 0, 0) == 0x911B; // not finished yet
+            gl.DeleteSync(mark);
+        }
+        mark = gl.FenceSync(0x9117, 0);
+        constexpr unsigned kWatched = 100;
+        if (++m_watched < kWatched)
+            return;
+        const double now = nowMs(), picture = (now - m_watchSince) / kWatched, waited = m_waitMs / kWatched;
+        const bool card = m_behind > kWatched / 2 || waited > picture * 0.4;
+        const bool slow = picture > 23.0 && picture < 200.0 && card; // 20 ms each; longer is loading
+        m_watched = m_behind = 0;
+        m_waitMs = 0;
+        m_watchSince = now;
+        if (m_watchRest)
+        {
+            --m_watchRest;
+            return;
+        }
+        if (m_scaleBefore)
+        {
+            if (slow && picture > m_pictureBefore * 0.93)
+            {
+                std::fprintf(stderr, "[hd] fewer pixels did not help\n");
+                m_watch = ++m_watchFailed < 3; // another program may have held the card: tried again a minute later
+                m_watchRest = 30;
+                changeScale(m_scaleBefore);
+                m_scaleBefore = 0;
+                return;
+            }
+            m_scaleBefore = 0;
+        }
+        if (!slow || S <= 1)
+            return;
+        std::fprintf(stderr, "[hd] the graphics card is too slow for scale %d: %.1f ms a picture\n", S, picture);
+        m_scaleBefore = S;
+        m_pictureBefore = picture;
+        changeScale(S - 1);
+    }
+
+    // Local memory takes over for a moment, then the targets are made again at the new size.
+    void changeScale(int scale)
+    {
+        readAll();
+        for (auto &t : m_targets)
+            gl.DeleteTextures(1, &t->tex);
+        m_targets.clear();
+        for (auto &f : m_fbos)
+            gl.DeleteFramebuffers(1, &f.second);
+        m_fbos.clear();
+        if (m_copy)
+            gl.DeleteTextures(1, &m_copy);
+        m_copy = 0, m_copyW = m_copyH = 0;
+        S = scale;
+        std::fprintf(stderr, "[hd] scale %d\n", S);
+    }
+
     struct Vertex
     {
         float x, y, z, fog;
@@ -586,14 +701,23 @@ private:
     std::unordered_map<uint64_t, unsigned> m_fbos;
     std::unordered_map<uint64_t, Texture> m_textures;
     std::unordered_map<uint64_t, Content> m_contents;
+    std::unordered_map<uint64_t, std::array<uint32_t, 2>> m_parts; // width and height in use
     uint64_t m_textureBytes = 0;
     unsigned m_errors = 0;
+    std::array<void *, 2> m_marks{};
+    bool m_watch = !std::getenv("PS2X_KEEP_SCALE");
+    unsigned m_watched = 0, m_behind = 0;
+    unsigned m_watchRest = 0, m_watchFailed = 0;
+    int m_scaleBefore = 0;
+    double m_waitMs = 0, m_watchSince = 0, m_pictureBefore = 0;
     Key m_key{};
     GSDrawState m_state{};
     std::array<uint32_t, 256> m_clut{};
     std::vector<Vertex> m_verts;
     Box m_box{};
     float m_uvMin = 0, m_maxU = 0, m_maxV = 0;
+    float m_usedU = 0, m_usedV = 0; // triangles: the part of the texture they show, unless m_whole
+    bool m_whole = false, m_partU = false, m_partV = false;
     std::vector<uint32_t> m_pixels;
     std::vector<float> m_floats;
     unsigned m_copy = 0, m_small[2]{};
@@ -634,6 +758,14 @@ private:
             gl.AttachShader(p, s);
         }
         gl.LinkProgram(p);
+        int ok = 0;
+        gl.GetProgramiv(p, 0x8B82, &ok);
+        if (!ok)
+        {
+            char log[2048] = {};
+            gl.GetProgramInfoLog(p, sizeof(log), nullptr, log);
+            throw std::runtime_error(std::string("HD shaders together: ") + log);
+        }
         return p;
     }
 
@@ -810,7 +942,9 @@ private:
                 m_floats.resize(size_t(w) * h * 4);
             else
                 m_pixels.resize(size_t(w) * h);
+            const double asked = nowMs();
             gl.ReadPixels(0, 0, w, h, kGlRgba, t.depth ? kGlFloat : kGlByte, t.depth ? static_cast<void *>(m_floats.data()) : m_pixels.data());
+            m_waitMs += nowMs() - asked;
             const uint32_t base = GSInternal::framePageBaseToBlock(t.fbp);
             const bool sixteen = !t.depth && (t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S);
             const double scale = depthScale(t.psm), top = scale - 1.0;
@@ -971,6 +1105,9 @@ private:
                 m_verts.push_back(o[i]);
                 if (s.prim.fst)
                     m_uvMin = std::min({m_uvMin, o[i].s, o[i].t}), m_maxU = std::max(m_maxU, o[i].s), m_maxV = std::max(m_maxV, o[i].t);
+                const float q = s.prim.fst ? 1.0f : o[i].q, u = s.prim.fst ? o[i].s : o[i].s / q * tw, t = s.prim.fst ? o[i].t : o[i].t / q * th;
+                m_whole |= !(q > 0.0f && u >= 0.0f && t >= 0.0f && u <= tw && t <= th); // it repeats, or is behind the camera
+                m_usedU = std::max(m_usedU, u), m_usedV = std::max(m_usedV, t);
             }
             cover(std::min({o[0].x, o[1].x, o[2].x}), std::min({o[0].y, o[1].y, o[2].y}), std::max({o[0].x, o[1].x, o[2].x}), std::max({o[0].y, o[1].y, o[2].y}));
             return;
@@ -996,18 +1133,27 @@ private:
             y1 = std::max(y1, y0 + 1.0f);
             if (!s.prim.tme && fillPages(batch, {int(x0), int(y0), int(x1) - 1, int(y1) - 1}))
                 return;
+            // Unfiltered, the PS2 reads the texture at the start of each pixel: with up to one texel too many it draws one
+            // texel per pixel and never reaches the last one, which belongs to the next picture of the atlas.
+            if (!s.linearFilter && u1 - u0 > x1 - x0 && u1 - u0 <= x1 - x0 + 1.0f)
+                u1 = u0 + x1 - x0;
+            if (!s.linearFilter && v1 - v0 > y1 - y0 && v1 - v0 <= y1 - y0 + 1.0f)
+                v1 = v0 + y1 - y0;
             Vertex o = make(v[1], v[1], x0, y0);
             if (!s.prim.fst)
                 o.q = 1.0f;
             // Bilinear samples stay inside the sprite's own texels, or neighbours in the atlas would bleed in.
-            auto limits = [](float a, float b, float &lo, float &hi)
+            // A picture that repeats has no such neighbours: past its edge comes its other side.
+            auto limits = [](float a, float b, float size, float &lo, float &hi)
             {
+                if (std::min(a, b) < -1.0f || std::max(a, b) > size + 1.0f)
+                    return;
                 lo = std::min(a, b) + 0.5f, hi = std::max(a, b) - 0.5f;
                 if (lo > hi)
                     lo = hi = (a + b) * 0.5f;
             };
             if (s.linearFilter || isFourBitIndexedPsm(c.tex0.psm))
-                limits(u0, u1, o.bounds[0], o.bounds[2]), limits(v0, v1, o.bounds[1], o.bounds[3]);
+                limits(u0, u1, tw, o.bounds[0], o.bounds[2]), limits(v0, v1, th, o.bounds[1], o.bounds[3]);
             const float su = s.prim.fst ? 1.0f : 1.0f / tw, sv = s.prim.fst ? 1.0f : 1.0f / th;
             auto corner = [&](bool right, bool bottom)
             {
@@ -1036,6 +1182,7 @@ private:
         for (int i : {0, 1, 2, 2, 1, 3})
             m_verts.push_back(o[i]);
         m_uvMin = -1.0f;
+        m_whole = true;
         cover(std::min(ax, bx) - 1, std::min(ay, by) - 1, std::max(ax, bx) + 1, std::max(ay, by) + 1);
     }
 
@@ -1143,6 +1290,25 @@ private:
             w = std::min(w, (uint32_t(m_maxU) + 64u) & ~63u);
             h = std::min(h, (uint32_t(m_maxV) + 64u) & ~63u);
         }
+        const bool four = isFourBitIndexedPsm(x.psm), eight = isEightBitIndexedPsm(x.psm);
+        const uint64_t palette = four || eight ? hashBytes(reinterpret_cast<const uint8_t *>(m_clut.data()), four ? 64 : 1024) : m_key[8];
+        // The game declares textures larger than they are, and other ones lie around them in memory: with those counted
+        // in, the same picture looked new nearly every time. How much is really shown is learned for each palette.
+        m_partU = m_partV = false;
+        if (s.prim.type != GS_PRIM_SPRITE && !m_whole && !regionU && !regionV && w * h > 4096u)
+        {
+            auto &part = m_parts[mix(mix(palette, uint64_t(w) << 32 | h), uint64_t(x.tbw) << 8 | x.psm)];
+            const auto grow = [](uint32_t &known, uint32_t &size, float used)
+            {
+                const uint32_t step = std::max(size / 8u, 16u);
+                known = std::max(known, std::min(size, (uint32_t(used) + 1u + step) / step * step));
+                const bool less = known < size;
+                size = known;
+                return less;
+            };
+            m_partU = grow(part[0], w, m_usedU);
+            m_partV = grow(part[1], h, m_usedV);
+        }
         if (regionU)
             w = std::min<uint32_t>(1024u, ((c.clamp & 1u) ? (((c.clamp >> 4) & 0x3FFu) | ((c.clamp >> 14) & 0x3FFu)) : ((c.clamp >> 14) & 0x3FFu)) + 1u);
         if (regionV)
@@ -1187,8 +1353,7 @@ private:
         Content &content = m_contents[shape];
         if (content.version != newest)
             content = {newest, contentHash(x.tbp0, x.tbw, x.psm, w, h)};
-        const bool four = isFourBitIndexedPsm(x.psm), eight = isEightBitIndexedPsm(x.psm);
-        const uint64_t id = mix(mix(mix(content.hash, (uint64_t(w) << 32 | h) + x.psm * 65536ull), four ? hashBytes(reinterpret_cast<const uint8_t *>(m_clut.data()), 64) : eight ? hashBytes(reinterpret_cast<const uint8_t *>(m_clut.data()), 1024) : m_key[8]), x.tbw);
+        const uint64_t id = mix(mix(mix(content.hash, (uint64_t(w) << 32 | h) + x.psm * 65536ull), palette), x.tbw);
         Texture &out = m_textures[id];
         out.used = m_frame;
         if (out.tex)
@@ -1241,6 +1406,62 @@ private:
             out[0] = top, out[1] = r, out[2] = g, out[3] = b;
     }
 
+    // siren's red water moves its picture's green into the alpha of the depth buffer's pages, one page after another,
+    // seen as 16-bit pixels: columns 0-7 go to 8-15, and so on, and the mask keeps all but the top byte.
+    bool copiesGreenToAlpha() const
+    {
+        const GSDrawState &s = m_state;
+        const auto &c = s.context;
+        const auto &x = c.tex0;
+        const bool copies = c.alpha == 0x8000000064ull || !s.prim.abe; // (source - destination) * 1 + destination
+        const bool passes = (c.test & 0xC001u) == 0u || (c.test & 0xF00Fu) == 0x1001u; // all, or colour only
+        if (m_verts.size() != 24u || s.prim.type != GS_PRIM_SPRITE || !s.prim.tme || !s.prim.fst || s.prim.fge || s.linearFilter || !copies || !passes ||
+            c.frame.psm != GS_PSM_CT16 || x.psm != GS_PSM_CT16 || c.frame.fbmsk != 0x3FFFu || c.frame.fbw != 1u || x.tbw != 1u || x.tbp0 % 32u ||
+            (c.fba & 1u) || (!c.zbuf.zmask && !(c.test & 1u)) || ((c.test >> 17) & 3u) != 1u || (c.test >> 14 & 1u) || c.clamp ||
+            c.scissor.x0 || c.scissor.y0 || c.scissor.x1 < 63 || c.scissor.y1 < 63 ||
+            !x.tcc || x.tfx > 1u || s.texa.ta0 >= 128u || s.texa.ta1 < 128u || s.texa.aem)
+            return false;
+        for (int i = 0; i < 24; ++i)
+        {
+            const Vertex &v = m_verts[i];
+            const int k = i % 6;
+            const float right = k == 1 || k >= 4 ? 8.0f : 0.0f, bottom = k == 2 || k == 3 || k == 5 ? 64.0f : 0.0f, u = float(i / 6 * 16) + right;
+            if (std::fabs(v.x - u - 8.0f) > 0.01f || std::fabs(v.y - bottom) > 0.01f || std::fabs(v.s - u) > 0.51f || std::fabs(v.t - bottom) > 0.51f)
+                return false;
+            for (int j = 0; j < 4 && x.tfx == 0u; ++j)
+                if (v.col[j] != 128u)
+                    return false;
+        }
+        return true;
+    }
+
+    // Done in local memory, where the top byte of a depth page always is: drawn, each page would wait for the card twice.
+    bool copyGreenToAlpha(uint32_t from, uint32_t to)
+    {
+        from %= kPages, to %= kPages;
+        bool shared = false; // a target with an alpha of its own
+        for (auto &t : m_targets)
+            shared |= t->ver[to] == m_ver[to] && !is24(t->psm);
+        if (from == to || (shared && m_vramVer[to] != m_ver[to]))
+            return false;
+        if (stale(from, false))
+        {
+            std::bitset<kPages> need;
+            need[from] = true;
+            m_why = "green to alpha";
+            fetchPages(need); // brings the pages that follow, too
+        }
+        const uint32_t *in = reinterpret_cast<const uint32_t *>(m_vram + from * 8192u);
+        uint32_t *out = reinterpret_cast<uint32_t *>(m_vram + to * 8192u);
+        for (int i = 0; i < 2048; ++i)
+            out[i] = (out[i] & 0xFFFFFFu) | (in[i] & 0xFF00u) << 16;
+        m_solidMask[to] &= 0xFFFFFFu;
+        m_texVer[to] = ++m_clock;
+        if (shared)
+            m_ver[to] = m_vramVer[to] = m_clock;
+        return true;
+    }
+
     void drawBatch()
     {
         const GSDrawState &s = m_state;
@@ -1248,6 +1469,8 @@ private:
         const Box area{std::max<int>(m_box.x0, c.scissor.x0), std::max<int>(m_box.y0, c.scissor.y0), std::min<int>(m_box.x1, c.scissor.x1), std::min<int>(m_box.y1, c.scissor.y1)};
         const uint32_t ztst = (c.test >> 17) & 3u;
         if (area.x0 > area.x1 || area.y0 > area.y1 || ztst == 0u)
+            return;
+        if (copiesGreenToAlpha() && copyGreenToAlpha(c.tex0.tbp0 / 32u, c.frame.fbp))
             return;
         bool scaled = false;
         const unsigned tex = s.prim.tme ? batchTexture(scaled) : 0u;
@@ -1367,13 +1590,16 @@ private:
         const uint32_t mask = c.frame.fbmsk;
         const bool alphaWrites = (mask >> 24) != 0xFFu && !is24(c.frame.psm);
         const bool target24 = scaled && c.tex0.psm == GS_PSM_CT24;
+        // The card's own filter reads past the edge of a target. A picture that repeats there has to start again at its
+        // first texel: siren draws the clouds of its last sky this way.
+        const bool wraps = scaled && s.prim.type == GS_PRIM_SPRITE && (m_uvMin < -1.0f || m_maxU > float(s.textureWidth) + 1.0f || m_maxV > float(s.textureHeight) + 1.0f);
         for (int i = 0; i < count; ++i)
         {
             const Pass &p = passes[i];
             const float u[36] = {
                 2.0f / color.w, 2.0f / color.h, 0, 0,
-                float(s.textureWidth), float(s.textureHeight), s.prim.fst ? 1.0f : 0.0f, s.linearFilter ? 1.0f : 0.0f,
-                float(c.clamp & 3u), float((c.clamp >> 2) & 3u), float(c.tex0.tfx), c.tex0.tcc ? 1.0f : 0.0f,
+                float(s.textureWidth), float(s.textureHeight), s.prim.fst ? 1.0f : 0.0f, s.linearFilter ? (wraps ? 2.0f : 1.0f) : 0.0f,
+                m_partU ? 1.0f : float(c.clamp & 3u), m_partV ? 1.0f : float((c.clamp >> 2) & 3u), float(c.tex0.tfx), c.tex0.tcc ? 1.0f : 0.0f,
                 float((c.clamp >> 4) & 0x3FFu), float((c.clamp >> 14) & 0x3FFu), float((c.clamp >> 24) & 0x3FFu), float((c.clamp >> 34) & 0x3FFu),
                 float(s.fogR), float(s.fogG), float(s.fogB), s.prim.fge ? 1.0f : 0.0f,
                 float(p.test), float((c.test >> 4) & 255u), p.invert ? 1.0f : 0.0f, ((c.fba & 1u) ? 1.0f : 0.0f) + (target24 ? 2.0f : 0.0f),
@@ -1395,3 +1621,20 @@ private:
             eachTargetPage(*depth, area, [&](uint32_t p, int, int, int, int) { depth->ver[p] = m_ver[p] = m_texVer[p] = ++m_clock; });
     }
 };
+
+namespace
+{
+    bool hdWorks()
+    {
+        try
+        {
+            GSHdRenderer::check();
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            std::fprintf(stderr, "[hd] this way of drawing does not work here: %s\n", error.what());
+            return false;
+        }
+    }
+}

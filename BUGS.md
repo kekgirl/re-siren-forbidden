@@ -1,11 +1,11 @@
 # Known problems
 
-- Missions after the third have not been played.
+- Missions after the third have been opened and looked at, but not played from start to finish.
 - Linux has not been played. macOS is not supported yet.
 - In 16:9, menu text and other flat pictures are stretched sideways.
 - The last half second or so of a film's sound can be missing. The game itself does not send it.
 - On macOS the program has no icon yet.
-- On the "Mission Objective" screen, a thin slice of the text shows a second time lower down.
+- The game's own "Screen Position" option does not move the picture.
 
 # Reporting a problem
 

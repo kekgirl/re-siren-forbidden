@@ -1715,7 +1715,18 @@ void GSCpuBackend::PrepareHd()
         return;
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_hd)
-        m_hd = std::make_shared<GSHdRenderer>(m_vram, m_readVramFuncs, m_writeVramFuncs);
+    {
+        try
+        {
+            m_hd = std::make_shared<GSHdRenderer>(m_vram, m_readVramFuncs, m_writeVramFuncs);
+        }
+        catch (const std::exception &error)
+        {
+            std::fprintf(stderr, "[hd] %s: drawing with the processor\n", error.what());
+            gsHdDisable();
+            return;
+        }
+    }
     else
         m_hd->invalidateAll(m_vram);
     m_hdStale = false;
@@ -3430,11 +3441,17 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
         const uint16_t maxU = static_cast<uint16_t>((clamp >> 14) & 0x3FFu);
         const uint16_t minV = static_cast<uint16_t>((clamp >> 24) & 0x3FFu);
         const uint16_t maxV = static_cast<uint16_t>((clamp >> 34) & 0x3FFu);
-        auto axisCoordinate = [&](float texF, int size) -> float
+        // Unfiltered, the PS2 samples at the start of each pixel (the small step only absorbs rounding).
+        const float startU = !state.linearFilter && u1f > u0f ? 0.0f : 0.5f;
+        const float startV = !state.linearFilter && v1f > v0f ? 0.0f : 0.5f;
+        const float stepU = startU == 0.0f ? 1.0f / 1024.0f : 0.0f;
+        const float stepV = startV == 0.0f ? 1.0f / 1024.0f : 0.0f;
+
+        auto axisCoordinate = [&](float texF, int size, float round) -> float
         {
             if (state.prim.fst)
             {
-                const int fixed = static_cast<int>((texF * 16.0f) + 0.5f);
+                const int fixed = static_cast<int>((texF * 16.0f) + round);
                 const uint16_t sample = static_cast<uint16_t>(clampInt(fixed, 0, 0xFFFF));
                 return static_cast<float>(sample) / 16.0f;
             }
@@ -3447,19 +3464,19 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch, const RasterContext
         columns.resize(static_cast<size_t>(drawX1 - drawX0 + 1));
         for (int x = drawX0; x <= drawX1; ++x)
         {
-            float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
-            float texUf = u0f + (u1f - u0f) * tx;
+            float tx = (static_cast<float>(x - unclippedX0) + startU) / spriteW;
+            float texUf = u0f + (u1f - u0f) * tx + stepU;
             columns[static_cast<size_t>(x - drawX0)] =
-                PrepareTextureAxis(axisCoordinate(texUf, texW), texW, wrapU, minU, maxU, state.linearFilter);
+                PrepareTextureAxis(axisCoordinate(texUf, texW, startU), texW, wrapU, minU, maxU, state.linearFilter);
         }
 
         const PixelPipeline pipe = MakePixelPipeline(state, raster);
         const TextureSampler sampler = MakeTextureSampler(state, *raster.cache, raster.clut);
         for (int y = raster.firstRow(drawY0); y <= raster.lastRow(drawY1); ++y)
         {
-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
-            float texVf = v0f + (v1f - v0f) * ty;
-            const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH), texH, wrapV, minV, maxV, state.linearFilter);
+            float ty = (static_cast<float>(y - unclippedY0) + startV) / spriteH;
+            float texVf = v0f + (v1f - v0f) * ty + stepV;
+            const TextureAxis row = PrepareTextureAxis(axisCoordinate(texVf, texH, startV), texH, wrapV, minV, maxV, state.linearFilter);
 
             if (raster.batched)
             {

@@ -112,11 +112,11 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             clearBit(PAD_R1);
         if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_ONE))
             clearBit(PAD_L2);
-        if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_THREE))
+        if (IsKeyDown(KEY_THREE))
             clearBit(PAD_R2);
         if (IsKeyDown(KEY_ENTER))
             clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
+        if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_TAB))
             clearBit(PAD_SELECT);
         if (IsKeyDown(KEY_LEFT_CONTROL))
             clearBit(PAD_L3);
