@@ -1945,8 +1945,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
-        // The next thing queued for the GS marks this vblank, so lists from before it must be through.
-        ps2SyncGeometry();
+        // Lists from before may still be on their way: the next one takes the mark of this vblank with it.
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)

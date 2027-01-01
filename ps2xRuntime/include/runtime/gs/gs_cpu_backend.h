@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_texture_page_cache.h"
 
@@ -36,6 +37,8 @@ public:
     // The guest's privileged GS registers. While the GS thread lags behind the EE, DISPFB already names a
     // buffer it is still clearing or drawing; local memory and the display registers are captured in
     // stream order at each vblank so presentation shows a frame the guest had finished.
+    std::optional<GSPresentationRequest> TakeVBlankMark();
+    void QueueVBlankMark(const GSPresentationRequest &mark);
     void SetDisplayRegisters(const GSRegisters *regs);
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;

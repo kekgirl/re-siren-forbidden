@@ -313,9 +313,16 @@ namespace
 
         void push(PS2Memory &memory, std::vector<uint8_t> &&list)
         {
+            auto mark = ps2TakeVBlankMark();
+            if (mark) // never more than about a picture ahead
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_done.wait(lock, [this]() { return m_marks < 2u; });
+                ++m_marks;
+            }
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                m_lists.push_back({&memory, std::move(list), _mm_getcsr()});
+                m_lists.push_back({&memory, std::move(list), _mm_getcsr(), std::move(mark)});
                 m_pending.fetch_add(1u, std::memory_order_release);
             }
             m_wake.notify_one();
@@ -337,6 +344,7 @@ namespace
             PS2Memory *memory;
             std::vector<uint8_t> data;
             unsigned int csr; // the guest's float rounding applies here too
+            std::optional<GSPresentationRequest> mark; // a vblank came before this list
         };
 
         void loop()
@@ -354,6 +362,8 @@ namespace
                 try
                 {
                     _mm_setcsr(list.csr);
+                    if (list.mark)
+                        ps2QueueVBlankMark(*list.mark);
                     list.memory->processVIF1Data(list.data.data(), static_cast<uint32_t>(list.data.size()));
                 }
                 catch (const std::exception &error)
@@ -361,7 +371,9 @@ namespace
                     std::cerr << "[VIF1] display list failed: " << error.what() << std::endl;
                 }
                 lock.lock();
-                if (m_pending.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+                if (list.mark)
+                    --m_marks;
+                if (m_pending.fetch_sub(1u, std::memory_order_acq_rel) == 1u || list.mark)
                     m_done.notify_all();
             }
         }
@@ -372,6 +384,7 @@ namespace
         std::condition_variable m_done;
         std::deque<List> m_lists;
         std::atomic<uint32_t> m_pending{0u};
+        uint32_t m_marks = 0; // vblanks the lists still to do bring with them
         bool m_stop = false;
     };
     thread_local bool GeometryThread::t_isWorker = false;
@@ -910,14 +923,15 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        ps2SyncGeometry();
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
+            // The console does not wait for the drawing here either, and the game's vblank handler reads the field from it.
             uint64_t val = gs_regs.csr.load();
             return (uint32_t)(val >> (off * 8));
         }
+        ps2SyncGeometry();
         uint64_t *reg = gsRegPtr(gs_regs, address);
         if (!reg)
             return 0;
@@ -959,12 +973,13 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        ps2SyncGeometry();
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
+            // The console does not wait for the drawing here either, and the game's vblank handler reads the field from it.
             return gs_regs.csr.load();
         }
+        ps2SyncGeometry();
         uint64_t *reg = gsRegPtr(gs_regs, address);
         return reg ? *reg : 0;
     }

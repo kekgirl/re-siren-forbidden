@@ -607,24 +607,8 @@ public:
             else
                 g_hdLatest = slot, g_hdNext.clear();
         }
-        // Forget textures not used for a while.
         if (m_frame % 64u == 0u)
-            for (auto it = m_textures.begin(); it != m_textures.end();)
-                // Films make a new picture 25 times a second: kept for long, they filled a small card's memory.
-                if (it->second.used + (m_textureBytes > 768ull << 20 || it->second.bytes >= 1u << 20 ? 30u : 200u) < m_frame)
-                {
-                    m_textureBytes -= it->second.bytes;
-                    if (it->second.bytes < 1u << 20 && m_spareBytes < kSpareBytes)
-                    {
-                        m_spares[it->second.size].free.push_back(it->second.tex);
-                        m_spareBytes += it->second.bytes;
-                    }
-                    else
-                        gl.DeleteTextures(1, &it->second.tex);
-                    it = m_textures.erase(it);
-                }
-                else
-                    ++it;
+            forgetTextures(false);
         prepareSpares();
         if (m_contents.size() + m_parts.size() > 65536u) // learned again when needed
         {
@@ -773,7 +757,7 @@ private:
     };
     static constexpr uint64_t kSpareBytes = 256ull << 20;
     std::unordered_map<uint64_t, Spares> m_spares;
-    uint64_t m_spareBytes = 0;
+    uint64_t m_spareBytes = 0, m_sought = 0;
     struct Content
     {
         uint64_t version = 0, hash = 0;
@@ -1444,6 +1428,8 @@ private:
     {
         Spares &spares = m_spares[uint64_t(w) << 32 | h];
         ++spares.asked;
+        if (spares.free.empty() && std::exchange(m_sought, m_frame) != m_frame)
+            forgetTextures(true);
         if (spares.free.empty())
             return texture(kGlRgba8, int(w), int(h), false);
         const unsigned tex = spares.free.back();
@@ -1451,6 +1437,31 @@ private:
         m_spareBytes -= uint64_t(w) * h * 4u;
         gl.BindTexture(kGlTexture2D, tex);
         return tex;
+    }
+
+    // Those not used for a while; or, to have some to fill again, all of the last pictures in the sizes that ran out:
+    // the game keeps loading other pictures to the same places.
+    void forgetTextures(bool scarce)
+    {
+        for (auto it = m_textures.begin(); it != m_textures.end();)
+        {
+            const Texture &old = it->second;
+            // Films make a new picture 25 times a second: kept for long, they filled a small card's memory.
+            if (old.tex && old.used + (scarce ? 3u : m_textureBytes > 768ull << 20 || old.bytes >= 1u << 20 ? 30u : 200u) < m_frame && (!scarce || m_spares[old.size].free.size() < 8u))
+            {
+                m_textureBytes -= old.bytes;
+                if (scarce || (old.bytes < 1u << 20 && m_spareBytes < kSpareBytes))
+                {
+                    m_spares[old.size].free.push_back(old.tex);
+                    m_spareBytes += old.bytes;
+                }
+                else
+                    gl.DeleteTextures(1, &old.tex);
+                it = m_textures.erase(it);
+            }
+            else
+                ++it;
+        }
     }
 
     void prepareSpares()
@@ -1533,8 +1544,9 @@ private:
         if (regionV)
             h = std::min<uint32_t>(1024u, (((c.clamp >> 2) & 1u) ? (((c.clamp >> 24) & 0x3FFu) | ((c.clamp >> 34) & 0x3FFu)) : ((c.clamp >> 34) & 0x3FFu)) + 1u);
 
+        // One declared past the end of the memory would go on with the picture on screen: never what is shown.
         std::bitset<kPages> need;
-        eachPage(x.tbp0, x.tbw, x.psm, 0, 0, w - 1, h - 1, [&](uint32_t p) { need[p] = stale(p, readsTopByteOnly(x.psm)) || (m_early[p] == m_ver[p] && holder(p)); }); // copied early: the sharp picture is still the one to use
+        eachPage(x.tbp0, x.tbw, x.psm, 0, 0, w - 1, h - 1, [&](uint32_t p) { need[p] = p >= x.tbp0 / 32u && (stale(p, readsTopByteOnly(x.psm)) || (m_early[p] == m_ver[p] && holder(p))); }); // copied early: the sharp picture is still the one to use
         if (need.any())
         {
             if ((x.psm == GS_PSM_CT32 || x.psm == GS_PSM_CT24) && x.tbp0 % 32u == 0u)
@@ -1738,7 +1750,7 @@ private:
             const Vertex *v = &m_verts[at];
             uint64_t hash = mix(kind, 1u);
             for (int k = 0; k < 3 && s.prim.tme; ++k)
-                hash = mix(hash, uint64_t(uint32_t(int(std::lround(across(v[k], fst) * 256.0f)))) << 32 | uint32_t(int(std::lround(down(v[k], fst) * 256.0f))));
+                hash = mix(hash, uint64_t(uint32_t(_mm_cvtss_si32(_mm_set_ss(across(v[k], fst) * 256.0f)))) << 32 | uint32_t(_mm_cvtss_si32(_mm_set_ss(down(v[k], fst) * 256.0f))));
             m_now.insert(m_now.end(), v, v + 3);
             m_nowHash.push_back(hash);
             int found = -1;

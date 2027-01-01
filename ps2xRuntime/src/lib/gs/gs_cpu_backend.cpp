@@ -1,3 +1,4 @@
+#include "runtime/ps2_geometry_thread.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ThreadNaming.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -1613,8 +1614,54 @@ void GSCpuBackend::SetAsync(bool enabled)
     m_async = false;
 }
 
+namespace
+{
+    std::atomic<GSCpuBackend *> g_marked{nullptr}; // the backend that shows a picture at each vblank
+}
+
+std::optional<GSPresentationRequest> ps2TakeVBlankMark()
+{
+    GSCpuBackend *backend = g_marked.load(std::memory_order_acquire);
+    return backend ? backend->TakeVBlankMark() : std::nullopt;
+}
+
+void ps2QueueVBlankMark(const GSPresentationRequest &mark)
+{
+    if (GSCpuBackend *backend = g_marked.load(std::memory_order_acquire))
+        backend->QueueVBlankMark(mark);
+}
+
+// Game thread only: what the screen shows from the last vblank on, once for each. The registers are read at the first
+// thing the game sends after it, because its own vblank handler sets them.
+std::optional<GSPresentationRequest> GSCpuBackend::TakeVBlankMark()
+{
+    const uint64_t tick = m_displayRegs ? m_displayRegs->vsyncTick.load(std::memory_order_acquire) : m_lastQueuedVSync;
+    if (tick == m_lastQueuedVSync)
+        return std::nullopt;
+    m_lastQueuedVSync = tick;
+    GSPresentationRequest display{};
+    display.pmode = m_displayRegs->pmode;
+    display.smode2 = m_displayRegs->smode2;
+    display.dispfb1 = m_displayRegs->dispfb1;
+    display.display1 = m_displayRegs->display1;
+    display.dispfb2 = m_displayRegs->dispfb2;
+    display.display2 = m_displayRegs->display2;
+    display.bgcolor = m_displayRegs->bgcolor;
+    display.vsyncTick = tick;
+    return display;
+}
+
+void GSCpuBackend::QueueVBlankMark(const GSPresentationRequest &mark)
+{
+    Command capture{};
+    capture.kind = Command::Kind::CaptureFrame;
+    capture.display = mark;
+    Enqueue(std::move(capture));
+}
+
 void GSCpuBackend::SetDisplayRegisters(const GSRegisters *regs)
 {
+    g_marked.store(regs ? this : nullptr, std::memory_order_release);
     std::lock_guard<std::mutex> lock(m_queueMutex);
     m_displayRegs = regs;
     m_lastQueuedVSync = regs ? regs->vsyncTick.load(std::memory_order_acquire) : 0u;
@@ -1622,33 +1669,16 @@ void GSCpuBackend::SetDisplayRegisters(const GSRegisters *regs)
 
 void GSCpuBackend::Enqueue(Command &&command)
 {
+    // A display list brings the mark of the vblank before it, see GeometryThread.
+    if (command.kind != Command::Kind::CaptureFrame && !ps2OnGeometryThread())
+        if (const auto mark = TakeVBlankMark())
+            QueueVBlankMark(*mark);
     bool wake = false;
     {
         std::unique_lock<std::mutex> lock(m_queueMutex);
         m_queueProgress.wait(lock, [this]() { return m_queue.size() < kMaxQueuedCommands; });
         // The GS thread only sleeps on an empty queue.
         wake = m_queue.empty();
-        // Nothing was queued since the vblank, so this stream position is the vblank itself.
-        if (m_displayRegs)
-        {
-            const uint64_t tick = m_displayRegs->vsyncTick.load(std::memory_order_acquire);
-            if (tick != m_lastQueuedVSync)
-            {
-                m_lastQueuedVSync = tick;
-                Command capture{};
-                capture.kind = Command::Kind::CaptureFrame;
-                capture.display.pmode = m_displayRegs->pmode;
-                capture.display.smode2 = m_displayRegs->smode2;
-                capture.display.dispfb1 = m_displayRegs->dispfb1;
-                capture.display.display1 = m_displayRegs->display1;
-                capture.display.dispfb2 = m_displayRegs->dispfb2;
-                capture.display.display2 = m_displayRegs->display2;
-                capture.display.bgcolor = m_displayRegs->bgcolor;
-                capture.display.vsyncTick = tick;
-                m_queue.push_back(std::move(capture));
-                ++m_queueSubmitted;
-            }
-        }
         m_queue.push_back(std::move(command));
         ++m_queueSubmitted;
     }
@@ -2114,7 +2144,12 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
     if (!sixteenBit && !thirtyTwoBit)
         return;
 
-    m_clutGeneration = nextClutGeneration();
+    bool changed = false; // the game loads the same palette again and again
+    const auto keep = [&](uint32_t at, uint32_t value)
+    {
+        changed |= m_clut[at] != static_cast<uint16_t>(value);
+        m_clut[at] = static_cast<uint16_t>(value);
+    };
     const uint32_t entryCount = fourBit ? 16u : 256u;
     const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
     const uint32_t destinationBase = (static_cast<uint32_t>(tex0.csa) & csaMask) << 4u;
@@ -2141,18 +2176,22 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
             sourceY = static_cast<uint32_t>(texclut.cov);
         }
 
-        const uint32_t raw = ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY); 
+        // The sharp renderer keeps no texture page to honour, so nothing has to be copied for a few colours.
+        const uint32_t raw = m_hd && m_vram ? m_readVramFuncs[tex0.cpsm & 0x3Fu](m_vram, tex0.cbp, sourceWidth, sourceX, sourceY)
+                                            : ReadTextureVramUnlocked(tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
         const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
         if (sixteenBit)
         {
-            m_clut[destination] = static_cast<uint16_t>(raw);
+            keep(destination, raw);
         }
         else
         {
-            m_clut[destination] = static_cast<uint16_t>(raw & 0xFFFFu);
-            m_clut[destination + 256u] = static_cast<uint16_t>(raw >> 16u);
+            keep(destination, raw & 0xFFFFu);
+            keep(destination + 256u, raw >> 16u);
         }
     }
+    if (changed)
+        m_clutGeneration = nextClutGeneration();
 }
 
 void GSCpuBackend::FlushNow()
@@ -3173,7 +3212,8 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
 void GSCpuBackend::ExpandClut(const GSDrawState &state, uint32_t *rgba)
 {
     const auto &tex = state.context.tex0;
-    for (uint32_t index = 0; index < 256u; ++index)
+    const uint32_t count = m_hd && isFourBitIndexedPsm(tex.psm) ? 16u : 256u;
+    for (uint32_t index = 0; index < count; ++index)
         rgba[index] = LookupCLUT(state, static_cast<u8>(index), tex.cpsm, tex.csm, tex.csa, tex.psm);
 }
 
