@@ -90,46 +90,16 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     }
     else
     {
-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
-            clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
-            clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
-            clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
-            clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-            clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-            clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-            clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-            clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
-            clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
-            clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_ONE))
-            clearBit(PAD_L2);
-        if (IsKeyDown(KEY_THREE))
-            clearBit(PAD_R2);
-        if (IsKeyDown(KEY_ENTER))
-            clearBit(PAD_START);
-        if (IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_TAB))
-            clearBit(PAD_SELECT);
-        if (IsKeyDown(KEY_LEFT_CONTROL))
-            clearBit(PAD_L3);
-        if (IsKeyDown(KEY_RIGHT_CONTROL))
-            clearBit(PAD_R3);
-
-        // WASD is the left stick too (tuning a sightjack only listens to the stick), IJKL the right one.
-        auto axis = [](int less, int more)
-        { return static_cast<uint8_t>(128 + 127 * (int(IsKeyDown(more)) - int(IsKeyDown(less)))); };
-        data[6] = axis(KEY_A, KEY_D);
-        data[7] = axis(KEY_W, KEY_S);
-        data[4] = axis(KEY_J, KEY_L);
-        data[5] = axis(KEY_I, KEY_K);
+        constexpr uint16_t bits[] = {PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_CROSS, PAD_CIRCLE, PAD_SQUARE, PAD_TRIANGLE,
+                                     PAD_L1, PAD_R1, PAD_L2, PAD_R2, PAD_L3, PAD_R3, PAD_SELECT, PAD_START}; // in siren::Button's order
+        for (int b = 0; b < siren::LeftStickUp; ++b)
+            if (siren::buttonDown(b))
+                clearBit(bits[b]);
+        auto axis = [](int less, int more) { return static_cast<uint8_t>(128 + 127 * siren::keyAxis(less, more)); };
+        data[6] = axis(siren::LeftStickLeft, siren::LeftStickRight);
+        data[7] = axis(siren::LeftStickUp, siren::LeftStickDown);
+        data[4] = axis(siren::RightStickLeft, siren::RightStickRight);
+        data[5] = axis(siren::RightStickUp, siren::RightStickDown);
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);

@@ -10,6 +10,7 @@
 #include "siren_extra_functions.inl"
 #include "siren_sound_functions.inl"
 #include "siren_film_end.inl"
+#include "siren_button_text.inl"
 void registerSirenTableFunctions(PS2Runtime &runtime); // siren_table_functions.inl, in register_functions.cpp
 #if defined(PS2X_ENABLE_DEBUG_UI) && !defined(PLATFORM_VITA)
 #include "ps2_debug_panel.h"
@@ -268,7 +269,7 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        registerSirenExtras(runtime); registerSirenSound(runtime); registerSirenFilmEnd(runtime); registerSirenTableFunctions(runtime);
+        registerSirenExtras(runtime); registerSirenSound(runtime); registerSirenFilmEnd(runtime); registerSirenButtonText(runtime); registerSirenTableFunctions(runtime);
         runtime.run();
 
 #ifdef _DEBUG

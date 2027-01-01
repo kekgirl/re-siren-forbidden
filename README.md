@@ -101,6 +101,10 @@ would each need their own.
 - **CRT look.** Optional scanlines and dark edges. F2 switches it while playing.
 - **Controllers.** Any pad the system knows. PS3 and Switch Pro controllers are also read directly. If the buttons of
   a pad are wrong, the launcher asks for them one by one and remembers them.
+- **The right buttons on screen.** The game's messages name the buttons of what you play with: Xbox, PlayStation or
+  Switch controller, or the keys you chose on the keyboard. They change as soon as you pick up the other one, or stay
+  the same if you prefer. The map's help and the game's own Option page are pictures, and keep the PlayStation names.
+- **Any keys you like.** Every button and stick direction can be moved to another key in the launcher.
 - **Films.** All 84 films of the disc were run to the end and their sound compared with the disc.
 - **Saves.** The memory card is an ordinary folder, easy to copy.
 - **Crash reports.** If the game stops, it leaves a text file to attach to an issue. Nothing is sent by itself.
@@ -139,6 +143,9 @@ from start to finish, so surprises are still possible later on. Known problems a
 
 ## Controls
 
+The keys to start with, as named on an English (QWERTY) keyboard. The launcher's Controls page shows their names on
+yours, and changes any of them: choose a line, then press the new key.
+
 | PlayStation | Key | PlayStation | Key |
 |---|---|---|---|
 | D-pad | Arrows | L1 / R1 | Q / E |
@@ -148,11 +155,16 @@ from start to finish, so surprises are still possible later on. Known problems a
 | Square | Z | Select (map) | Right Shift or Tab |
 | Triangle | V | Right stick | I J K L |
 
+Space, Esc, Left Shift, and 0 and 1 on the number pad also work as Cross, Circle, L2, Square and Triangle, as long as
+you give them no other use.
+
 | Key | While playing |
 |---|---|
 | F11 | Fullscreen or window |
 | F2 | CRT look on or off |
 | F12 | Writes a bug report, and saves a picture |
+
+Start (Enter) skips any film or scene.
 
 Controllers can be plugged in at any time. On Windows, a PS3 controller needs the free DsHidMini driver.
 

@@ -17,7 +17,7 @@ def write(path, text):
 
 
 used = set()
-for name in ('siren_film_end.inl',):
+for name in ('siren_film_end.inl', 'siren_button_text.inl'):
     with open(os.path.join(RUNTIME, 'include', name), encoding='utf-8') as f:
         used |= set(re.findall(r'\bsub_[0-9A-F]{8}_0x[0-9a-f]+', f.read()))
 types = '#include <cstdint>\nstruct R5900Context;\nclass PS2Runtime;\n'

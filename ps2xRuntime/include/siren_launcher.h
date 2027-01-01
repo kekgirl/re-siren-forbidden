@@ -18,7 +18,8 @@ namespace siren
     struct Settings
     {
         int width = 1920, height = 1080, fullscreen = 1, crt = 1, wide = 1, vsync = 1;
-        int smooth = 0, bright = 100, speed = 0, sixty = 1;
+        int smooth = 0, bright = 100, speed = 0, sixty = 1, buttons = 0;
+        Keys keys = kDefaultKeys;
         std::string disc; // UTF-8 path of the disc image
     };
 
@@ -76,6 +77,10 @@ namespace siren
                 if ((std::sscanf(word, "resolution=%dx%d", &a, &b) == 2 || std::sscanf(word, "%dx%d", &a, &b) == 2) &&
                     a >= 640 && a <= 7680 && b >= 480 && b <= 4320)
                     s.width = a, s.height = b;
+                if (std::strncmp(word, "keys=", 5) == 0)
+                    s.keys = parseKeys(word + 5);
+                if (std::sscanf(word, "buttons=%d", &a) == 1)
+                    s.buttons = std::clamp(a, 0, 4);
                 if (std::sscanf(word, "bright=%d", &a) == 1)
                     s.bright = std::clamp(a, 50, 200);
                 for (const auto &[name, flag] : flags)
@@ -91,7 +96,15 @@ namespace siren
         return "resolution=" + std::to_string(s.width) + "x" + std::to_string(s.height) + "\nfullscreen=" + std::to_string(s.fullscreen) +
                "\ncrt=" + std::to_string(s.crt) + "\nwide=" + std::to_string(s.wide) + "\nvsync=" + std::to_string(s.vsync) +
                "\nsmooth=" + std::to_string(s.smooth) + "\nbright=" + std::to_string(s.bright) +
-               "\nspeed=" + std::to_string(s.speed) + "\nsixty=" + std::to_string(s.sixty) + "\ndisc=" + s.disc + "\n";
+               "\nspeed=" + std::to_string(s.speed) + "\nsixty=" + std::to_string(s.sixty) + "\nbuttons=" + std::to_string(s.buttons) +
+               "\nkeys=" + formatKeys(s.keys) + "\ndisc=" + s.disc + "\n";
+    }
+
+    inline void applyControls(const Settings &s)
+    {
+        g_keys = s.keys;
+        g_capChoice = s.buttons;
+        nameKeyCaps();
     }
 
     inline void loadSettings(const std::string &dir)
@@ -102,6 +115,7 @@ namespace siren
             g_settings = parseSettings(saved);
             UnloadFileText(saved);
         }
+        applyControls(g_settings);
     }
 
     inline void applyWindow(const Settings &s)
@@ -314,6 +328,14 @@ namespace siren
         };
         int row = Display;
         bool pageOn = false, stickMid = true;
+
+        // The controls page: three columns of nine rows, one for each key and three more.
+        enum { Shown = Buttons, PadSetup, DefaultKeys, KeyRows, KeyColumn = 9 };
+        const char *shown[] = {"Automatic", "Xbox", "PlayStation", "Switch", "Keyboard"};
+        auto keyX = [](int i) { return 62 + i / KeyColumn * 336.0f; };
+        auto keyY = [](int i) { return 32 + i % KeyColumn * 29.0f; };
+        int keyRow = Cross;
+        bool keysOn = false, waiting = false; // waiting: the next key pressed is the one for keyRow
         int at = Play, frame = 0;
         float needle = Play;
         bool start = false, done = false;
@@ -366,20 +388,33 @@ namespace siren
             };
 
             // ---- input
-            const bool wasSetup = setupOn;
+            const bool wasSetup = setupOn, wasWaiting = waiting;
+            if (waiting)
+            {
+                const int k = GetKeyPressed();
+                if (k == KEY_ESCAPE || at != Controls || IsMouseButtonPressed(MOUSE_BUTTON_LEFT))
+                    waiting = false;
+                else if (keyAllowed(k))
+                {
+                    setKey(set.keys, keyRow, k);
+                    applyControls(set);
+                    waiting = false;
+                }
+            }
             auto pad = [&](int b) {
                 bool any = false;
-                for (int i = 0; i < kPads && !wasSetup; ++i)
+                for (int i = 0; i < kPads && !wasSetup && !wasWaiting; ++i)
                     any |= padAvailable(i) && padPressed(i, b);
                 return any;
             };
             const float stick = g_activePad >= 0 && !setupOn ? padAxis(g_activePad, GAMEPAD_AXIS_LEFT_X) : 0;
             const int flick = stickCentred && std::fabs(stick) > 0.6f ? (stick > 0 ? 1 : -1) : 0;
             stickCentred = std::fabs(stick) < 0.3f;
-            const int turn = int(IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_TAB) || pad(GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) -
-                             int(IsKeyPressed(KEY_LEFT) || pad(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
-            int change = int(IsKeyPressed(KEY_UP) || pad(GAMEPAD_BUTTON_LEFT_FACE_UP)) - int(IsKeyPressed(KEY_DOWN) || pad(GAMEPAD_BUTTON_LEFT_FACE_DOWN));
-            bool act = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_SPACE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+            auto key = [&](int k) { return !wasWaiting && IsKeyPressed(k); };
+            const int turn = int(key(KEY_RIGHT) || key(KEY_TAB) || pad(GAMEPAD_BUTTON_LEFT_FACE_RIGHT)) -
+                             int(key(KEY_LEFT) || pad(GAMEPAD_BUTTON_LEFT_FACE_LEFT));
+            int change = int(key(KEY_UP) || pad(GAMEPAD_BUTTON_LEFT_FACE_UP)) - int(key(KEY_DOWN) || pad(GAMEPAD_BUTTON_LEFT_FACE_DOWN));
+            bool act = key(KEY_ENTER) || key(KEY_SPACE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
             const float stickY = g_activePad >= 0 && !setupOn ? padAxis(g_activePad, GAMEPAD_AXIS_LEFT_Y) : 0;
             if (stickMid && std::fabs(stickY) > 0.6f)
                 change = stickY < 0 ? 1 : -1;
@@ -392,11 +427,18 @@ namespace siren
                 if (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressed(KEY_ESCAPE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
                     pageOn = false;
             }
+            else if (keysOn && !setupOn)
+            {
+                keyRow = (keyRow - change + (turn + flick) * KeyColumn + KeyRows) % KeyRows;
+                if (key(KEY_BACKSPACE) || key(KEY_ESCAPE) || pad(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
+                    keysOn = false;
+            }
             else
                 at = std::clamp(at + turn + flick, 0, Count - 1);
             bool openPage = at == Graphics && !pageOn && (act || change);
+            bool openKeys = at == Controls && !keysOn && !setupOn && (act || change);
             const bool right = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT); // the previous value
-            if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || right)
+            if (!wasWaiting && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || right))
             {
                 for (int i = 0; i < Count; ++i)
                     if (over(stationX(float(i)) - 100, 508, 200, 84))
@@ -404,6 +446,8 @@ namespace siren
                         act = !right && (at == i || i == Play || i == Quit); // the first click shows a page, the next one uses it
                         openPage = i == Graphics;
                         pageOn = pageOn && i == Graphics;
+                        openKeys = false;
+                        keysOn = keysOn && i == Controls;
                         at = i;
                     }
                 for (int i = 0; i < Rows && at == Graphics; ++i)
@@ -415,16 +459,22 @@ namespace siren
                             turnRow(i, -1);
                         act = !right;
                     }
-                if (at != Graphics && over(300, 385, 500, 75))
+                for (int i = 0; i < KeyRows && at == Controls && !setupOn; ++i)
+                    if (over(keyX(i) - 10, keyY(i) - 3, 320, 29))
+                    {
+                        keysOn = act = true;
+                        keyRow = i;
+                    }
+                if (at != Graphics && at != Controls && over(300, 385, 500, 75))
                     act = true;
             }
             if (pageOn && act)
             {
                 if (row == Defaults)
                 {
-                    const std::string disc = set.disc;
+                    const Settings old = set;
                     set = Settings{};
-                    set.disc = disc;
+                    set.disc = old.disc, set.keys = old.keys, set.buttons = old.buttons;
                     mode = int(modes.size()) - 1;
                     for (int i = 0; i < int(modes.size()); ++i)
                         if (modes[i] == std::pair{set.width, set.height})
@@ -438,16 +488,35 @@ namespace siren
             }
             else if (openPage)
                 pageOn = true, row = Display;
-            SetExitKey(pageOn ? KEY_NULL : KEY_ESCAPE); // Escape leaves the page first
+            SetExitKey(pageOn || keysOn || wasWaiting ? KEY_NULL : KEY_ESCAPE); // Escape leaves the page first
             if (at == Graphics)
                 act = false;
-            if (at == Controls && act && !setupOn)
+            if (openKeys)
+                keysOn = true;
+            else if (at == Controls && act && !setupOn)
             {
-                setup = Setup{};
-                setupOn = true;
+                if (keyRow < Buttons)
+                {
+                    waiting = true;
+                    while (GetKeyPressed()) // this Enter is not the answer
+                        ;
+                }
+                else if (keyRow == PadSetup)
+                {
+                    setup = Setup{};
+                    setupOn = true;
+                }
+                else
+                {
+                    if (keyRow == Shown)
+                        set.buttons = (set.buttons + 1) % 5;
+                    else
+                        set.keys = kDefaultKeys;
+                    applyControls(set);
+                }
                 act = false;
             }
-            else if (act && at == Play && g_build.start && !build.ready)
+            if (act && at == Play && g_build.start && !build.ready)
             {
                 if (discOk && !build.running)
                     g_build.start(set.disc);
@@ -522,14 +591,13 @@ namespace siren
             }
             else if (at == Controls)
             {
-                const char *keys[][2] = {{"D-pad", "Arrow keys"}, {"Left stick", "W A S D"}, {"Cross", "X"}, {"Circle", "C"},
-                                         {"Square", "Z"}, {"Triangle", "V"}, {"Start", "Enter"}, {"Select", "Right Shift"},
-                                         {"L1 / R1", "Q / E"}, {"L2 / R2", "1 / 3"}, {"L3 / R3", "Left / Right Ctrl"}, {"Fullscreen", "F11"}, {"CRT look", "F2"}, {"Bug report", "F12"}};
-                for (int i = 0; i < 14; ++i)
+                for (int i = 0; i < KeyRows; ++i)
                 {
-                    const float x = i < 7 ? 190.0f : 590.0f, y = 50 + (i % 7) * 33.0f;
-                    text(ui, keys[i][0], x, y, 21, grey, 0);
-                    text(ui, keys[i][1], x + 320, y, 21, gold, 1);
+                    const bool on = keysOn && keyRow == i, mouse = over(keyX(i) - 10, keyY(i) - 3, 320, 29);
+                    if (on)
+                        DrawRectangleGradientH(int(X(keyX(i) - 10)), int(Y(keyY(i) - 3)), int(320 * u), int(27 * u), {150, 100, 10, 90}, {150, 100, 10, 10});
+                    text(ui, i < Buttons ? kButtonNames[i] : i == Shown ? "Buttons shown" : i == PadSetup ? "Set up a controller" : "Default keys", keyX(i), keyY(i), 19, on || mouse ? white : grey, 0);
+                    text(ui, on && waiting ? "..." : i < Buttons ? keyName(set.keys[i]).full : i == Shown ? shown[set.buttons] : "", keyX(i) + 300, keyY(i), 19, gold, 1);
                 }
             }
             else
@@ -617,16 +685,24 @@ namespace siren
                     hint = setup.jid < 0 ? "on the controller you want to set up. Backspace cancels"
                                          : TextFormat("%d of %d. Enter skips, Backspace cancels", int(setup.step) + 1, int(setupSteps().size()));
                 }
+                else if (waiting)
+                {
+                    value = std::string("Press the key for ") + kButtonNames[keyRow];
+                    hint = "Any key except F2, F11 and F12. Escape cancels";
+                }
+                else if (!pads && g_ps3NeedsDriver)
+                {
+                    value = "PS3 controller";
+                    hint = "Windows needs the free DsHidMini driver before this pad can work";
+                }
                 else
                 {
                     value = pads ? padName : "Keyboard";
-                    hint = pads == 1 && direct != HidKind::None ? "Ready"
-                           : pads ? "Ready. Buttons wrong? Press Enter to set them up" : "Plug in a controller at any time";
-                    if (!pads && g_ps3NeedsDriver)
-                    {
-                        value = "PS3 controller";
-                        hint = "Windows needs the free DsHidMini driver before this pad can work";
-                    }
+                    hint = !keysOn ? "Enter or a click changes a key. F11 fullscreen, F2 CRT look, F12 bug report"
+                           : keyRow == Shown ? "The buttons named in the game's texts: those of what you play with, or always the same"
+                           : keyRow == PadSetup ? "Only for a controller whose buttons are wrong: press them one by one"
+                           : keyRow == DefaultKeys ? "Puts all the keys back as they were"
+                                                   : "Enter, then the new key. A key already in use changes places. Backspace leaves";
                 }
             }
                 break;

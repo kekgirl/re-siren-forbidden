@@ -2,6 +2,7 @@
 // Makes any controller Windows can see usable: built-in list, saved setups, then a standard guess.
 #include "raylib.h"
 #include "siren_hid.h"
+#include "siren_keys.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -186,9 +187,35 @@ namespace siren
         }
     }
 
+    inline std::atomic<int> g_capChoice{0}; // the launcher's "Buttons shown": 0 follows what is in use, else 1 + a CapStyle
+
+    // By the maker's number in the joystick's id, then by its name. Most other PC pads carry Xbox letters.
+    inline int capsOf(const std::string &guid, const std::string &name)
+    {
+        auto has = [&](const char *s) { return name.find(s) != std::string::npos; };
+        if (guid.compare(8, 4, "4c05") == 0 || has("PS3") || has("PS4") || has("PS5") || has("DualS") || has("PLAYSTATION") || has("PlayStation"))
+            return PlayStationCaps;
+        if (guid.compare(8, 4, "7e05") == 0 || has("Switch") || has("Nintendo"))
+            return SwitchCaps;
+        return XboxCaps;
+    }
+    inline void updateCaps()
+    {
+        int style = g_capChoice - 1;
+        if (const int i = g_activePad; style < 0 && i == kHidPad)
+            style = g_hidKind == HidKind::Ps3 ? PlayStationCaps : SwitchCaps;
+        else if (style < 0 && i >= 0)
+        {
+            const char *guid = glfwJoystickPresent(i) ? glfwGetJoystickGUID(i) : nullptr, *name = guid ? glfwGetJoystickName(i) : nullptr;
+            style = capsOf(guid && std::string(guid).size() == 32 ? guid : std::string(32, '0'), name ? name : "");
+        }
+        g_capStyle = style < 0 ? int(KeyboardCaps) : style;
+    }
+
     // Main thread, once per frame: maps newly plugged pads and tracks which device is in use.
     inline void updatePads()
     {
+        updateCaps(); // as of the frame before
         g_hidBefore = g_hidNow;
         g_hidNow = g_hidButtons;
         for (int j = 0; j < kJoysticks; ++j)
