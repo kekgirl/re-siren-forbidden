@@ -29,6 +29,7 @@
 #include <bitset>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 using namespace GSInternal;
 
