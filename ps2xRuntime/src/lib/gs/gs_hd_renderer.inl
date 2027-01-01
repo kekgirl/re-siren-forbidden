@@ -611,14 +611,21 @@ public:
         if (m_frame % 64u == 0u)
             for (auto it = m_textures.begin(); it != m_textures.end();)
                 // Films make a new picture 25 times a second: kept for long, they filled a small card's memory.
-                if (it->second.used + (m_textureBytes > 768ull << 20 || it->second.bytes >= 1u << 20 ? 30u : 600u) < m_frame)
+                if (it->second.used + (m_textureBytes > 768ull << 20 || it->second.bytes >= 1u << 20 ? 30u : 200u) < m_frame)
                 {
-                    gl.DeleteTextures(1, &it->second.tex);
                     m_textureBytes -= it->second.bytes;
+                    if (it->second.bytes < 1u << 20 && m_spareBytes < kSpareBytes)
+                    {
+                        m_spares[it->second.size].free.push_back(it->second.tex);
+                        m_spareBytes += it->second.bytes;
+                    }
+                    else
+                        gl.DeleteTextures(1, &it->second.tex);
                     it = m_textures.erase(it);
                 }
                 else
                     ++it;
+        prepareSpares();
         if (m_contents.size() + m_parts.size() > 65536u) // learned again when needed
         {
             m_contents.clear();
@@ -757,7 +764,16 @@ private:
     {
         unsigned tex = 0;
         uint64_t bytes = 0, used = 0;
+        uint64_t size = 0;
     };
+    struct Spares // textures of one size, ready to be filled
+    {
+        std::vector<unsigned> free;
+        uint64_t asked = 0;
+    };
+    static constexpr uint64_t kSpareBytes = 256ull << 20;
+    std::unordered_map<uint64_t, Spares> m_spares;
+    uint64_t m_spareBytes = 0;
     struct Content
     {
         uint64_t version = 0, hash = 0;
@@ -1422,6 +1438,62 @@ private:
         return hash;
     }
 
+    // Making a texture takes the driver ten times longer than filling it, and turning around can ask for a thousand in
+    // a second. Those no longer used are filled again, and a few are made ahead at each picture.
+    unsigned spare(uint32_t w, uint32_t h)
+    {
+        Spares &spares = m_spares[uint64_t(w) << 32 | h];
+        ++spares.asked;
+        if (spares.free.empty())
+            return texture(kGlRgba8, int(w), int(h), false);
+        const unsigned tex = spares.free.back();
+        spares.free.pop_back();
+        m_spareBytes -= uint64_t(w) * h * 4u;
+        gl.BindTexture(kGlTexture2D, tex);
+        return tex;
+    }
+
+    void prepareSpares()
+    {
+        for (int made = 0; made < 2 && m_spareBytes < kSpareBytes / 2; ++made)
+        {
+            std::pair<const uint64_t, Spares> *most = nullptr; // the size that would run out first
+            for (auto &sized : m_spares)
+                if (sized.second.asked > 8u && (!most || sized.second.asked * (most->second.free.size() + 1) > most->second.asked * (sized.second.free.size() + 1)))
+                    most = &sized;
+            const uint32_t w = most ? uint32_t(most->first >> 32) : 0u, h = most ? uint32_t(most->first) : 0u;
+            if (!most || most->second.free.size() > most->second.asked / 2u || uint64_t(w) * h * 4u >= 1u << 20)
+                return;
+            most->second.free.push_back(texture(kGlRgba8, int(w), int(h), false));
+            m_spareBytes += uint64_t(w) * h * 4u;
+        }
+    }
+
+    // Nearly all textures: a block of 16 x 16 or 32 x 16 points at a time, its place looked up once.
+    void indexed(uint32_t tbp, uint32_t tbw, uint32_t w, uint32_t h, bool four)
+    {
+        const uint32_t across = four ? 32u : 16u, size = PS2_GS_VRAM_SIZE;
+        for (uint32_t y = 0; y < h; y += 16u)
+            for (uint32_t x = 0; x < w; x += across)
+            {
+                const uint32_t start = four ? GSPSMT4::addrPSMT4(tbp, tbw, x, y) : GSPSMT8::addrPSMT8(tbp, tbw, x, y);
+                const uint32_t right = std::min(across, w - x), down = std::min(16u, h - y);
+                for (uint32_t v = 0; v < down; ++v)
+                {
+                    uint32_t *out = &m_pixels[size_t(y + v) * w + x];
+                    if (four)
+                        for (uint32_t u = 0; u < right; ++u)
+                        {
+                            const uint32_t at = start + GSPSMT4::columnTable4[v][u];
+                            out[u] = m_clut[(m_vram[(at >> 1) % size] >> ((at & 1u) * 4u)) & 15u];
+                        }
+                    else
+                        for (uint32_t u = 0; u < right; ++u)
+                            out[u] = m_clut[m_vram[(start + GSPSMT8::columnTable8[v][u]) % size]];
+                }
+            }
+    }
+
     // The GL texture for the current batch; scaled is set when it is a copy of a render target.
     unsigned batchTexture(bool &scaled)
     {
@@ -1515,6 +1587,9 @@ private:
         const double start = nowMs();
         m_pixels.resize(size_t(w) * h);
         const auto read = m_read[x.psm & 63u];
+        if (x.psm == GS_PSM_T8 || x.psm == GS_PSM_T4)
+            indexed(x.tbp0, x.tbw, w, h, x.psm == GS_PSM_T4);
+        else
         for (uint32_t v = 0; v < h; ++v)
             for (uint32_t u = 0; u < w; ++u)
             {
@@ -1524,7 +1599,8 @@ private:
                                               : x.psm == GS_PSM_CT16 || x.psm == GS_PSM_CT16S ? applyTexa(s.texa, x.psm, Rgba5551ToRgba8888(static_cast<u16>(raw)))
                                                                                              : raw;
             }
-        out.tex = texture(kGlRgba8, int(w), int(h), false);
+        out.tex = spare(w, h);
+        out.size = uint64_t(w) << 32 | h;
         gl.TexSubImage2D(kGlTexture2D, 0, 0, 0, int(w), int(h), kGlRgba, kGlByte, m_pixels.data());
         out.bytes = uint64_t(w) * h * 4u;
         m_textureBytes += out.bytes;
